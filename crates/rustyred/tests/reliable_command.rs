@@ -2,8 +2,8 @@ use rustyred::engine::hash::Hash;
 #[cfg(feature = "test-fault-injection")]
 use rustyred::CommandOutcome;
 use rustyred::{
-    CommandError, CommandTransition, Database, DatabaseValue, EmbeddedCommand, Error, NodeRecord,
-    OperationId,
+    CommandError, CommandResolution, CommandTransition, Database, DatabaseValue, EmbeddedCommand,
+    Error, ErrorKind, NodeRecord, OperationId,
 };
 use serde_json::json;
 
@@ -27,6 +27,200 @@ impl EmbeddedCommand for SetValue {
             result: self.0.to_be_bytes().to_vec(),
         })
     }
+}
+
+struct RefuseReservation(u64);
+
+impl EmbeddedCommand for RefuseReservation {
+    const NAME: &'static str = "test.refuse-reservation";
+    const VERSION: u32 = 1;
+
+    fn argument_digest(&self) -> Hash {
+        Hash::of(&self.0.to_be_bytes())
+    }
+
+    fn evaluate(&self, _: &DatabaseValue, _: &OperationId) -> Result<CommandTransition, Error> {
+        Err(Error::new(
+            ErrorKind::Storage,
+            "insufficient_stock",
+            format!("cannot reserve {} units", self.0),
+        ))
+    }
+
+    fn is_terminal_rejection(&self, error: &Error) -> bool {
+        error.code == "insufficient_stock"
+    }
+}
+
+#[test]
+fn refused_preview_does_not_bind_the_id_but_inbox_rejection_survives_advancing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("refused-inbox.rr");
+    let mut db = Database::create(&file).unwrap();
+    let basis = db.value().unwrap().basis().clone();
+    let id = OperationId::new("consumer", "request").unwrap();
+    let policy = RefuseReservation(9);
+    assert!(matches!(
+        db.preview_command(&id, &basis, &policy),
+        Err(CommandError::Rejected(_))
+    ));
+    assert!(db.resolve_operation(&id).unwrap().is_none());
+    let refused = db.receive_command(&id, &policy).unwrap_err();
+    assert!(
+        matches!(&refused, CommandError::Rejected(error) if error.code == "insufficient_stock")
+    );
+    db.receive_command(
+        &OperationId::new("producer", "other").unwrap(),
+        &SetValue(1),
+    )
+    .unwrap();
+    drop(db);
+    let mut db = Database::open(file).unwrap();
+    assert_eq!(db.receive_command(&id, &policy).unwrap_err(), refused);
+    assert!(matches!(
+        db.receive_command(&id, &RefuseReservation(2)),
+        Err(CommandError::Conflict(_))
+    ));
+    assert!(matches!(
+        db.preview_command(&id, &basis, &policy),
+        Err(CommandError::Conflict(_))
+    ));
+}
+
+#[test]
+fn terminal_rejection_replays_after_a_later_accepted_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("rejected.rr");
+    let mut db = Database::create(&path).unwrap();
+    let basis = db.value().unwrap().basis().clone();
+    let cursor = db.engine().sync_cursor();
+    let feed = db.engine().changes_since(&cursor).unwrap();
+    let publications = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observer = publications.clone();
+    db.engine_mut().unwrap().attach_commit_observer(
+        rustyred::engine::hooks::GraphCommitObserver::new(move |_| {
+            observer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }),
+    );
+    let id = OperationId::new("producer", "terminal").unwrap();
+    let rejection = db
+        .commit_command(&id, &basis, &RefuseReservation(10))
+        .unwrap_err();
+    assert!(
+        matches!(&rejection, CommandError::Rejected(error) if error.code == "insufficient_stock")
+    );
+    assert_eq!(db.value().unwrap().basis(), &basis);
+    assert_eq!(db.engine().sync_cursor(), cursor);
+    assert_eq!(db.engine().changes_since(&cursor).unwrap(), feed);
+    assert_eq!(publications.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(db.lookup_operation(&id).is_err());
+    let resolved = db.resolve_operation(&id).unwrap().unwrap();
+    assert!(
+        matches!(&resolved, CommandResolution::Rejected(receipt) if receipt.code == "insufficient_stock")
+    );
+    let other = OperationId::new("producer", "accepted").unwrap();
+    db.engine_mut().unwrap().set_keep_history(false);
+    let accepted = db.commit_command(&other, &basis, &SetValue(9)).unwrap();
+    assert_eq!(accepted.receipt().revision, basis.revision() + 1);
+    assert_eq!(publications.load(std::sync::atomic::Ordering::Relaxed), 1);
+    db.compact().unwrap();
+    drop(db);
+
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(db.resolve_operation(&id).unwrap(), Some(resolved));
+    assert!(matches!(
+        db.resolve_operation(&other).unwrap(),
+        Some(CommandResolution::Accepted(receipt)) if &receipt == accepted.receipt()
+    ));
+    assert_eq!(
+        db.commit_command(&id, &basis, &RefuseReservation(10))
+            .unwrap_err(),
+        rejection,
+    );
+    assert!(matches!(
+        db.commit_command(&id, &basis, &RefuseReservation(11)),
+        Err(CommandError::Conflict(error)) if error.code == "redcore_operation_conflict"
+    ));
+    assert_eq!(
+        db.value().unwrap().basis().revision(),
+        accepted.receipt().revision
+    );
+}
+
+#[test]
+fn stale_malformed_and_retryable_failures_leave_the_key_unbound() {
+    struct Failure(ErrorKind);
+    impl EmbeddedCommand for Failure {
+        const NAME: &'static str = "test.unbound";
+        const VERSION: u32 = 1;
+
+        fn argument_digest(&self) -> Hash {
+            Hash::of(b"unbound")
+        }
+
+        fn evaluate(&self, _: &DatabaseValue, _: &OperationId) -> Result<CommandTransition, Error> {
+            Err(Error::new(self.0, "test_failure", "retry with fresh input"))
+        }
+
+        fn is_terminal_rejection(&self, _: &Error) -> bool {
+            self.0 != ErrorKind::Storage
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut db = Database::create(directory.path().join("unbound.rr")).unwrap();
+    let stale = db.value().unwrap().basis().clone();
+    let advanced = OperationId::new("producer", "advanced").unwrap();
+    db.commit_command(&advanced, &stale, &SetValue(1)).unwrap();
+    let current = db.value().unwrap().basis().clone();
+    let id = OperationId::new("producer", "unbound").unwrap();
+    assert!(matches!(
+        db.commit_command(&id, &stale, &RefuseReservation(3)),
+        Err(CommandError::Conflict(error)) if error.code == "command_basis_conflict"
+    ));
+    for kind in [ErrorKind::Query, ErrorKind::Storage] {
+        assert!(matches!(
+            db.commit_command(&id, &current, &Failure(kind)),
+            Err(CommandError::Rejected(error)) if error.code == "test_failure"
+        ));
+        assert!(db.resolve_operation(&id).unwrap().is_none());
+    }
+    assert!(matches!(
+        db.commit_command(&id, &current, &Failure(ErrorKind::CommitOutcomeUnknown)),
+        Err(CommandError::OutcomeUnknown(error)) if error.code == "test_failure"
+    ));
+    assert!(db.resolve_operation(&id).unwrap().is_none());
+    assert_eq!(db.value().unwrap().basis(), &current);
+    db.commit_command(&id, &current, &SetValue(2)).unwrap();
+}
+
+#[cfg(feature = "test-fault-injection")]
+#[test]
+fn ambiguous_terminal_receipt_is_resolved_as_rejection_only_after_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ambiguous-terminal.rr");
+    let mut db = Database::create(&path).unwrap();
+    let id = OperationId::new("producer", "ambiguous-terminal").unwrap();
+    let basis = db.value().unwrap().basis().clone();
+    db.journal_for_test()
+        .inject_root_sync_failure_for_test(true, true);
+    assert!(matches!(
+        db.commit_command(&id, &basis, &RefuseReservation(10)),
+        Err(CommandError::OutcomeUnknown(_))
+    ));
+    assert!(db.resolve_operation(&id).is_err());
+    drop(db);
+
+    let mut db = Database::open(path).unwrap();
+    assert!(matches!(
+        db.resolve_operation(&id).unwrap(),
+        Some(CommandResolution::Rejected(receipt)) if receipt.code == "insufficient_stock"
+    ));
+    assert!(matches!(
+        db.commit_command(&id, &basis, &RefuseReservation(10)),
+        Err(CommandError::Rejected(error)) if error.code == "insufficient_stock"
+    ));
+    assert_eq!(db.value().unwrap().basis(), &basis);
 }
 
 #[test]

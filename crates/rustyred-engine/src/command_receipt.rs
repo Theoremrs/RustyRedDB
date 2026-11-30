@@ -12,9 +12,12 @@ use crate::versioned_graph::{
 
 const DOMAIN_V1: &[u8] = b"rustyred.operation\0\x01";
 const DOMAIN_V2: &[u8] = b"rustyred.operation\0\x02";
+const DOMAIN_V3: &[u8] = b"rustyred.operation\0\x03";
 const FIXED_BYTES_V1: usize = DOMAIN_V1.len() + 32 * 3 + 8 + 4;
 const POSITION_BYTES: usize = 32 + 8 + 8;
 const MAX_RECEIPT_BYTES: usize = FIXED_BYTES_V1 + POSITION_BYTES + MAX_OPERATION_RESULT_BYTES;
+const MAX_REJECTION_CODE_BYTES: usize = 256;
+const MAX_REJECTION_MESSAGE_BYTES: usize = 4096;
 
 /// Aggregate decoded tree bytes read along one operation lookup path. This
 /// also caps each individual operation-index chunk decoded during compaction.
@@ -50,6 +53,47 @@ pub struct StoredPreparedOperation {
     pub operation: StoredOperation,
     /// Version 1 receipts predate this position and return `None` on replay.
     pub position: Option<OperationPosition>,
+}
+
+/// A durable terminal refusal of this exact request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredOperationRejection {
+    pub request_digest: Hash,
+    pub code: String,
+    pub message: String,
+}
+
+impl StoredOperationRejection {
+    pub(crate) fn acceptance_error(self) -> GraphStoreError {
+        GraphStoreError::new(
+            "redcore_operation_terminal_rejection",
+            format!("{}: {}", self.code, self.message),
+        )
+    }
+}
+
+/// Authoritative outcome for a recorded operation key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum StoredOperationResolution {
+    Accepted(StoredPreparedOperation),
+    Rejected(StoredOperationRejection),
+}
+
+impl StoredOperationResolution {
+    pub fn request_digest(&self) -> Hash {
+        match self {
+            Self::Accepted(receipt) => receipt.operation.request_digest,
+            Self::Rejected(rejection) => rejection.request_digest,
+        }
+    }
+
+    pub(crate) fn acceptance(self) -> GraphStoreResult<StoredPreparedOperation> {
+        match self {
+            Self::Accepted(receipt) => Ok(receipt),
+            Self::Rejected(rejection) => Err(rejection.acceptance_error()),
+        }
+    }
 }
 
 /// Proposal and its receipt slot. The publication path fills the latter only
@@ -100,29 +144,7 @@ impl OperationPublication {
         }
         bytes.extend_from_slice(&length.to_be_bytes());
         bytes.extend_from_slice(&self.result);
-        let address = Hash::of(&bytes);
-        store.write(&[(address, &bytes)])?;
-
-        // Reuse the Prolly leaf layout privately. The catalog name supplies
-        // the entry's type and the generic leaf tag is fixed to `Node`.
-        let entry = GraphTreeEntry {
-            key: self.key.to_string(),
-            kind: GraphObjectKind::Node,
-            object_hash: address,
-            tombstone: false,
-        };
-        let tree = match &self.prior_index {
-            Some(prior) => {
-                build_prolly_tree_incremental(
-                    store,
-                    prior,
-                    &BTreeMap::from([(entry.key.clone(), entry)]),
-                )?
-                .tree
-            }
-            None => build_prolly_tree_from_entries(store, vec![entry])?,
-        };
-        Ok(tree.root)
+        stage_record(store, self.prior_index.as_ref(), self.key, &bytes)
     }
 
     pub fn accept(
@@ -143,6 +165,64 @@ impl OperationPublication {
         });
         &mut receipt.operation
     }
+}
+
+pub(crate) fn stage_rejection(
+    store: &dyn ChunkStore,
+    prior_index: Option<&GraphProllyTree>,
+    key: Hash,
+    rejection: &StoredOperationRejection,
+) -> GraphStoreResult<Hash> {
+    let code = rejection.code.as_bytes();
+    let message = rejection.message.as_bytes();
+    if code.is_empty()
+        || code.len() > MAX_REJECTION_CODE_BYTES
+        || message.len() > MAX_REJECTION_MESSAGE_BYTES
+    {
+        return Err(GraphStoreError::new(
+            "redcore_operation_rejection_invalid",
+            "terminal rejection requires a 1–256 byte code and a message of at most 4096 bytes",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(DOMAIN_V3.len() + 64 + 2 + 4 + code.len() + message.len());
+    bytes.extend_from_slice(DOMAIN_V3);
+    bytes.extend_from_slice(key.as_bytes());
+    bytes.extend_from_slice(rejection.request_digest.as_bytes());
+    bytes.extend_from_slice(&(code.len() as u16).to_be_bytes());
+    bytes.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(code);
+    bytes.extend_from_slice(message);
+    stage_record(store, prior_index, key, &bytes)
+}
+
+fn stage_record(
+    store: &dyn ChunkStore,
+    prior_index: Option<&GraphProllyTree>,
+    key: Hash,
+    bytes: &[u8],
+) -> GraphStoreResult<Hash> {
+    let address = Hash::of(bytes);
+    store.write(&[(address, bytes)])?;
+    // The catalog supplies the record type. Native operation entries use the
+    // existing Prolly leaf layout with the fixed `Node` tag.
+    let entry = GraphTreeEntry {
+        key: key.to_string(),
+        kind: GraphObjectKind::Node,
+        object_hash: address,
+        tombstone: false,
+    };
+    let tree = match prior_index {
+        Some(prior) => {
+            build_prolly_tree_incremental(
+                store,
+                prior,
+                &BTreeMap::from([(entry.key.clone(), entry)]),
+            )?
+            .tree
+        }
+        None => build_prolly_tree_from_entries(store, vec![entry])?,
+    };
+    Ok(tree.root)
 }
 
 pub(crate) fn result_too_large() -> GraphStoreError {
@@ -209,7 +289,7 @@ pub(crate) fn lookup_operation(
     store: &dyn ChunkStore,
     root: Hash,
     key: Hash,
-) -> GraphStoreResult<(GraphProllyTree, Option<StoredPreparedOperation>)> {
+) -> GraphStoreResult<(GraphProllyTree, Option<StoredOperationResolution>)> {
     let (index, entry) = graph_tree_entry_from_root_with_limit(
         store,
         root,
@@ -221,16 +301,32 @@ pub(crate) fn lookup_operation(
         return Ok((index, None));
     };
     let bytes = load_operation_bytes(store, entry.object_hash)?;
-    let stored = decode_operation(entry.object_hash, &bytes, key)?;
-    let receipt = StoredPreparedOperation {
-        operation: StoredOperation {
-            request_digest: stored.request_digest,
-            result: stored.result.to_vec(),
-            commit_id: stored.commit_id,
-            txn_id: stored.txn_id,
-            maintenance_failure: None,
-        },
-        position: stored.position,
+    let receipt = match decode_operation(entry.object_hash, &bytes, key)? {
+        DecodedOperation::Accepted {
+            request_digest,
+            commit_id,
+            txn_id,
+            result,
+            position,
+        } => StoredOperationResolution::Accepted(StoredPreparedOperation {
+            operation: StoredOperation {
+                request_digest,
+                result: result.to_vec(),
+                commit_id,
+                txn_id,
+                maintenance_failure: None,
+            },
+            position,
+        }),
+        DecodedOperation::Rejected {
+            request_digest,
+            code,
+            message,
+        } => StoredOperationResolution::Rejected(StoredOperationRejection {
+            request_digest,
+            code: code.to_owned(),
+            message: message.to_owned(),
+        }),
     };
     Ok((index, Some(receipt)))
 }
@@ -239,12 +335,19 @@ pub(crate) fn validate_operation(address: Hash, bytes: &[u8], key: Hash) -> Grap
     decode_operation(address, bytes, key).map(|_| ())
 }
 
-struct DecodedOperation<'a> {
-    request_digest: Hash,
-    commit_id: Hash,
-    txn_id: u64,
-    result: &'a [u8],
-    position: Option<OperationPosition>,
+enum DecodedOperation<'a> {
+    Accepted {
+        request_digest: Hash,
+        commit_id: Hash,
+        txn_id: u64,
+        result: &'a [u8],
+        position: Option<OperationPosition>,
+    },
+    Rejected {
+        request_digest: Hash,
+        code: &'a str,
+        message: &'a str,
+    },
 }
 
 fn decode_operation(
@@ -257,10 +360,12 @@ fn decode_operation(
             "invalid operation receipt at {address}"
         )));
     }
-    let (bytes, has_position) = if let Some(bytes) = bytes.strip_prefix(DOMAIN_V1) {
-        (bytes, false)
+    let (bytes, version) = if let Some(bytes) = bytes.strip_prefix(DOMAIN_V1) {
+        (bytes, 1)
     } else if let Some(bytes) = bytes.strip_prefix(DOMAIN_V2) {
-        (bytes, true)
+        (bytes, 2)
+    } else if let Some(bytes) = bytes.strip_prefix(DOMAIN_V3) {
+        (bytes, 3)
     } else {
         return Err(integrity_error("unrecognized operation receipt format"));
     };
@@ -271,9 +376,13 @@ fn decode_operation(
         ));
     }
     let (request_digest, bytes) = split_field::<32>(bytes)?;
+    let request_digest = Hash::from_bytes(*request_digest);
+    if version == 3 {
+        return decode_rejection(request_digest, bytes);
+    }
     let (commit_id, bytes) = split_field::<32>(bytes)?;
     let (txn, bytes) = split_field::<8>(bytes)?;
-    let (position, bytes) = if has_position {
+    let (position, bytes) = if version == 2 {
         let (root, bytes) = split_field::<32>(bytes)?;
         let (version, bytes) = split_field::<8>(bytes)?;
         let (writes, bytes) = split_field::<8>(bytes)?;
@@ -294,12 +403,35 @@ fn decode_operation(
             "invalid operation receipt transaction or result length",
         ));
     }
-    Ok(DecodedOperation {
-        request_digest: Hash::from_bytes(*request_digest),
+    Ok(DecodedOperation::Accepted {
+        request_digest,
         commit_id: Hash::from_bytes(*commit_id),
         txn_id,
         result,
         position,
+    })
+}
+
+fn decode_rejection(request_digest: Hash, bytes: &[u8]) -> GraphStoreResult<DecodedOperation<'_>> {
+    let (code_len, bytes) = split_field::<2>(bytes)?;
+    let (message_len, bytes) = split_field::<4>(bytes)?;
+    let code_len = usize::from(u16::from_be_bytes(*code_len));
+    let message_len = u32::from_be_bytes(*message_len) as usize;
+    if code_len == 0
+        || code_len > MAX_REJECTION_CODE_BYTES
+        || message_len > MAX_REJECTION_MESSAGE_BYTES
+        || bytes.len() != code_len + message_len
+    {
+        return Err(integrity_error("invalid terminal rejection lengths"));
+    }
+    let (code, message) = bytes.split_at(code_len);
+    let code = std::str::from_utf8(code).map_err(|_| integrity_error("invalid rejection code"))?;
+    let message =
+        std::str::from_utf8(message).map_err(|_| integrity_error("invalid rejection message"))?;
+    Ok(DecodedOperation::Rejected {
+        request_digest,
+        code,
+        message,
     })
 }
 

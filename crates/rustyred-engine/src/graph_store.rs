@@ -70,7 +70,8 @@ use sha2::{Digest, Sha256};
 use theorem_surface_contracts::sync::{ChangesSince, MutationLogEntry, SyncCursor};
 
 pub use crate::command_receipt::{
-    OperationPosition, StoredOperation, StoredPreparedOperation, MAX_OPERATION_RESULT_BYTES,
+    OperationPosition, StoredOperation, StoredOperationRejection, StoredOperationResolution,
+    StoredPreparedOperation, MAX_OPERATION_RESULT_BYTES,
 };
 pub use crate::graph::error::{GraphStoreError, GraphStoreResult};
 pub use crate::graph::in_memory::InMemoryGraphStore;
@@ -1474,6 +1475,14 @@ struct RedCoreCommitPlan {
 struct JournalCommitOptions<'a> {
     metadata: Option<&'a GraphCommitMetadata>,
     operation: Option<&'a mut OperationPublication>,
+}
+
+enum OperationRequest {
+    Resolved(StoredOperationResolution),
+    Unbound {
+        prior_catalog: Option<Hash>,
+        prior_index: Option<GraphProllyTree>,
+    },
 }
 
 fn property_hashes(properties: &Value) -> GraphStoreResult<BTreeMap<String, String>> {
@@ -3089,6 +3098,17 @@ impl RedCoreGraphStore {
         &self,
         key: Hash,
     ) -> GraphStoreResult<Option<StoredPreparedOperation>> {
+        self.lookup_committed_operation_resolution(key)?
+            .map(StoredOperationResolution::acceptance)
+            .transpose()
+    }
+
+    /// Resolve an accepted command or recorded terminal rejection through the
+    /// exclusive native writer. A healthy authoritative miss returns `None`.
+    pub fn lookup_committed_operation_resolution(
+        &self,
+        key: Hash,
+    ) -> GraphStoreResult<Option<StoredOperationResolution>> {
         let Some((_, catalog)) = self.operation_catalog()? else {
             return Ok(None);
         };
@@ -3225,6 +3245,62 @@ impl RedCoreGraphStore {
         })
     }
 
+    /// Bind a deterministic terminal refusal to this request at the observed
+    /// writer position. The receipt catalog advances without a graph revision.
+    /// The caller supplies the policy decision after validating the command.
+    pub fn record_operation_rejection(
+        &mut self,
+        key: Hash,
+        expected: SyncCursor,
+        rejection: StoredOperationRejection,
+    ) -> GraphStoreResult<StoredOperationResolution> {
+        let (prior_catalog, prior_index) =
+            match self.operation_request(key, rejection.request_digest)? {
+                OperationRequest::Resolved(resolution) => return Ok(resolution),
+                OperationRequest::Unbound {
+                    prior_catalog,
+                    prior_index,
+                } => (prior_catalog, prior_index),
+            };
+        self.ensure_graph_mirror_usable()?;
+        let current = self.sync_cursor();
+        if current != expected {
+            return Err(GraphStoreError::stale_write_base(current));
+        }
+        if matches!(&self.mutation_log, RetainedMutationLog::Paged(_)) {
+            return Err(GraphStoreError::new(
+                "redcore_terminal_rejection_v7_unsupported",
+                "the native v7 retention format does not support fresh terminal rejection records",
+            ));
+        }
+
+        let backend = self.chunk_store.get();
+        let publication =
+            ChunkPublicationWindow::new(Arc::clone(&backend), "redcore-terminal-rejection");
+        let root =
+            command_receipt::stage_rejection(&publication, prior_index.as_ref(), key, &rejection)?;
+        let mut roots = BTreeMap::from([(ROOT_NAME_OPERATIONS.to_string(), Some(root))]);
+        if prior_catalog.is_none() {
+            let empty = canonical_leaf_preimage(&[])?;
+            let empty_root = Hash::of(&empty);
+            publication.write(&[(empty_root, empty.as_slice())])?;
+            roots.insert(ROOT_NAME_GRAPH.to_string(), Some(empty_root));
+        }
+        backend.commit_catalog_updates_if_root(
+            prior_catalog,
+            &roots,
+            CommitMeta {
+                parents: Vec::new(),
+                author: "rustyred".to_string(),
+                message: "record terminal command rejection".to_string(),
+                timestamp_unix_ms: unix_ms(),
+                graph_version: self.store.version,
+            },
+        )?;
+        publication.finish_after_publication();
+        Ok(StoredOperationResolution::Rejected(rejection))
+    }
+
     fn commit_operation_with(
         &mut self,
         key: Hash,
@@ -3233,37 +3309,13 @@ impl RedCoreGraphStore {
         capture_position: bool,
         publish: impl FnOnce(&mut Self, &mut OperationPublication) -> GraphStoreResult<()>,
     ) -> GraphStoreResult<StoredPreparedOperation> {
-        let accepted_catalog = self.operation_catalog()?;
-        let backend = self.chunk_store.get();
-        let index_root = accepted_catalog
-            .as_ref()
-            .and_then(|(_, catalog)| catalog.get(ROOT_NAME_OPERATIONS));
-        let prior_index = if let Some(root) = index_root {
-            match command_receipt::lookup_operation(backend.as_chunk_store(), root, key)? {
-                (index, None) => Some(index),
-                (_, Some(stored)) if stored.operation.request_digest == digest => {
-                    return Ok(stored)
-                }
-                (_, Some(_)) => {
-                    return Err(GraphStoreError::new(
-                        "redcore_operation_conflict",
-                        "the operation key was already accepted for a different request digest",
-                    ));
-                }
-            }
-        } else {
-            None
+        let (prior_catalog, prior_index) = match self.operation_request(key, digest)? {
+            OperationRequest::Resolved(resolution) => return resolution.acceptance(),
+            OperationRequest::Unbound {
+                prior_catalog,
+                prior_index,
+            } => (prior_catalog, prior_index),
         };
-
-        let graph_state = accepted_catalog
-            .as_ref()
-            .and_then(|(_, catalog)| catalog.get(ROOT_NAME_REDCORE));
-        if graph_state != self.catalog_graph_state {
-            return Err(GraphStoreError::new(
-                "redcore_operation_reopen_required",
-                "accepted native graph state advanced outside this writer. Reopen before making further changes",
-            ));
-        }
         if result.len() > MAX_OPERATION_RESULT_BYTES {
             return Err(command_receipt::result_too_large());
         }
@@ -3272,7 +3324,7 @@ impl RedCoreGraphStore {
             request_digest: digest,
             result,
             prior_index,
-            prior_catalog: accepted_catalog.map(|(address, _)| address),
+            prior_catalog,
             writes: capture_position.then_some(0),
             accepted: None,
         };
@@ -3289,6 +3341,44 @@ impl RedCoreGraphStore {
             "redcore_operation_integrity",
             "successful command publication has no accepted receipt",
         ))
+    }
+
+    fn operation_request(&self, key: Hash, digest: Hash) -> GraphStoreResult<OperationRequest> {
+        let accepted_catalog = self.operation_catalog()?;
+        let backend = self.chunk_store.get();
+        let index_root = accepted_catalog
+            .as_ref()
+            .and_then(|(_, catalog)| catalog.get(ROOT_NAME_OPERATIONS));
+        let prior_index = if let Some(root) = index_root {
+            match command_receipt::lookup_operation(backend.as_chunk_store(), root, key)? {
+                (index, None) => Some(index),
+                (_, Some(stored)) if stored.request_digest() == digest => {
+                    return Ok(OperationRequest::Resolved(stored))
+                }
+                (_, Some(_)) => {
+                    return Err(GraphStoreError::new(
+                        "redcore_operation_conflict",
+                        "the operation key is already bound to a different request digest",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let graph_state = accepted_catalog
+            .as_ref()
+            .and_then(|(_, catalog)| catalog.get(ROOT_NAME_REDCORE));
+        if graph_state != self.catalog_graph_state {
+            return Err(GraphStoreError::new(
+                "redcore_operation_reopen_required",
+                "accepted native graph state advanced outside this writer. Reopen before making further changes",
+            ));
+        }
+        Ok(OperationRequest::Unbound {
+            prior_index,
+            prior_catalog: accepted_catalog.map(|(address, _)| address),
+        })
     }
 
     fn operation_catalog(&self) -> GraphStoreResult<Option<(Hash, RootCatalog)>> {
