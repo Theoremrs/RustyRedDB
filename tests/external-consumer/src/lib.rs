@@ -120,4 +120,94 @@ mod tests {
         );
         assert_eq!(spatial.bbox_search(43.0, -83.7, 43.1, -83.6), ["flint"]);
     }
+
+    #[test]
+    fn a_retained_read_and_original_command_receipt_survive_later_writes() {
+        use rustyred::engine::hash::Hash;
+        use rustyred::{
+            CommandTransition, DatabaseValue, EmbeddedCommand, Error, ErrorKind, OperationId,
+        };
+
+        struct Toggle;
+
+        impl EmbeddedCommand for Toggle {
+            const NAME: &'static str = "external.toggle";
+            const VERSION: u32 = 1;
+
+            fn argument_digest(&self) -> Hash {
+                Hash::of(b"[]")
+            }
+
+            fn evaluate(
+                &self,
+                value: &DatabaseValue,
+                _: &OperationId,
+            ) -> Result<CommandTransition, Error> {
+                let active = value
+                    .get_node("switch")?
+                    .and_then(|node| node.properties["active"].as_bool())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Storage,
+                            "missing_switch",
+                            "expected a boolean switch",
+                        )
+                    })?;
+                Ok(CommandTransition {
+                    upserts: vec![NodeRecord::new(
+                        "switch",
+                        ["Switch"],
+                        json!({ "active": !active }),
+                    )],
+                    result: vec![u8::from(!active)],
+                })
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("rustyred-external-receipt-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("switch.rr");
+        let mut db = Database::create(&path).unwrap();
+        db.upsert_node(NodeRecord::new(
+            "switch",
+            ["Switch"],
+            json!({ "active": false }),
+        ))
+        .unwrap();
+        let prior = db.value().unwrap();
+        let basis = prior.basis().clone();
+        let id = OperationId::new("external", "switch-on").unwrap();
+        let accepted = db.commit_command(&id, &basis, &Toggle).unwrap();
+        assert_eq!(accepted.receipt().result, [1]);
+        db.upsert_node(NodeRecord::new("later", ["Marker"], json!({})))
+            .unwrap();
+        let later = db.value().unwrap().basis().clone();
+        assert!(later.revision() > basis.revision() + 1);
+        assert_eq!(
+            prior.get_node("switch").unwrap().unwrap().properties["active"],
+            false
+        );
+        drop(prior);
+        drop(db);
+
+        let mut reopened = Database::open(&path).unwrap();
+        assert_eq!(
+            reopened.lookup_operation(&id).unwrap().as_ref(),
+            Some(accepted.receipt())
+        );
+        assert_eq!(
+            reopened.commit_command(&id, &basis, &Toggle).unwrap(),
+            accepted
+        );
+        let current = reopened.value().unwrap();
+        assert_eq!(current.basis(), &later);
+        assert_eq!(
+            current.get_node("switch").unwrap().unwrap().properties["active"],
+            true
+        );
+        drop(current);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
