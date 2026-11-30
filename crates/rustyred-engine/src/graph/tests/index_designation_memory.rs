@@ -156,3 +156,74 @@ fn repeated_ordered_designation_leaves_the_graph_and_transaction_unchanged() {
     assert_eq!(graph.status().graph_version, first.graph_version);
     assert_eq!(graph.ordered_designations().len(), 1);
 }
+
+#[test]
+fn relational_discovery_and_id_reads_leave_cold_payloads_borrowed() {
+    use crate::{AccessMethodRegistry, EdgeRecord, GraphRead, RelationalLens};
+
+    fn measure(payload_bytes: usize) -> (usize, usize) {
+        let mut graph = RedCoreGraphStore::memory();
+        graph
+            .upsert_node(NodeRecord::new("hot", ["Item"], json!({"score": 7})))
+            .unwrap();
+        graph
+            .upsert_node(NodeRecord::new(
+                "cold",
+                ["ArchiveEntry"],
+                json!({
+                    "body": "x".repeat(payload_bytes), "nested": ["y".repeat(payload_bytes)]
+                }),
+            ))
+            .unwrap();
+        graph
+            .upsert_edge(EdgeRecord::new(
+                "cold-edge",
+                "hot",
+                "Link",
+                "cold",
+                json!({"body": "z".repeat(payload_bytes)}),
+            ))
+            .unwrap();
+        let mut expected_nodes = Vec::new();
+        let mut expected_edges = Vec::new();
+        let owned = requested_bytes(|| {
+            expected_nodes.extend(graph.live_node_records().into_iter().map(|node| node.id));
+            expected_edges.extend(graph.live_edge_records().into_iter().map(|edge| edge.id));
+            expected_nodes.sort();
+            expected_edges.sort();
+        });
+        let borrowed = requested_bytes(|| {
+            let lens =
+                RelationalLens::from_graph_with_access_methods(&graph, AccessMethodRegistry::new())
+                    .unwrap();
+            assert_eq!(lens.relation("nodes").unwrap().row_ids(), expected_nodes);
+            assert_eq!(lens.relation("edges").unwrap().row_ids(), expected_edges);
+            let archive = lens.relation("archive_entry").unwrap();
+            assert!(archive
+                .schema
+                .columns
+                .iter()
+                .any(|column| column.name == "body"));
+            assert!(!archive
+                .schema
+                .columns
+                .iter()
+                .any(|column| column.name == "nested"));
+            assert_eq!(
+                lens.relation("item")
+                    .unwrap()
+                    .get("hot")
+                    .unwrap()
+                    .properties["score"],
+                7
+            );
+        });
+        (borrowed, owned)
+    }
+
+    let (small, _) = measure(1);
+    let (large, owned) = measure(1024 * 1024);
+    assert!(owned >= 3 * 1024 * 1024);
+    eprintln!("relational discovery, ids and hot lookup allocated {small} / {large} bytes (owned enumeration requested {owned})");
+    assert!(large.saturating_sub(small) < ALLOCATION_BUDGET);
+}
