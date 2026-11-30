@@ -23,9 +23,11 @@ budget charges declared decoded bytes before frame allocation, including
 re-reads for duplicate frames, catalog checks and graph descriptors. Mount
 reports the charged bytes. Existing frame, index and descriptor bounds also
 apply. A retained point read uses the verified index and its own cumulative
-chunk-byte limit. The caller owns
-generation selection and must exclude mutation and reclamation for the
-lifetime of the point reader.
+chunk-byte limit. Budgeted mount and point reads decode Zstandard frames into
+a buffer sized to the admitted decoded length. That buffer supplies decoder
+history. Native recovery and the native strict scan continue to stream
+Zstandard frames. The caller owns generation selection and must exclude
+mutation and reclamation for the lifetime of the point reader.
 
 Directory deployments stay a directory: `redcore.journal` plus whatever payload files that layout already used. `Database::migrate_journal` copies a journal into a new `.RR` file and leaves the source bytes unchanged. It does not migrate unrelated historical AOF distributions.
 
