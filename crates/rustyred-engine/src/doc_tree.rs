@@ -17,7 +17,7 @@ use crate::chunk_store::{
 use crate::cold_index::ColdTierKind;
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::hash::Hash;
-use crate::object_store::{content_hash_bytes, decompress_cold_bytes, DiskObjectStore};
+use crate::object_store::{content_hash_bytes, DiskObjectStore};
 
 const PATH_SEPARATOR: u8 = 0;
 const MAX_PREVIOUS_HASHES: usize = 64;
@@ -672,7 +672,7 @@ fn resolve_entry_body(
     // body chunk is missing, so normal reads always reach the one store above.
     if let Some(inline) = entry.inline.as_ref() {
         let body = if entry.inline_compressed {
-            decompress_cold_bytes(inline)?
+            decode_compressed_inline(inline, entry.size)?
         } else {
             inline.clone()
         };
@@ -836,7 +836,7 @@ fn encode_doc_entry(path: &PathKey, entry: &DocEntry) -> GraphStoreResult<Vec<u8
         (None, Some(_)) => return Err(invalid_entry("inline body has no content hash")),
         (Some(address), Some(inline)) => {
             let raw = if entry.inline_compressed {
-                decompress_cold_bytes(inline)?
+                decode_compressed_inline(inline, entry.size)?
             } else {
                 inline.to_vec()
             };
@@ -1005,7 +1005,7 @@ fn prepare_entry_for_persist(
             .inline
             .as_deref()
             .ok_or_else(|| invalid_entry("inline_compressed is set without inline bytes"))?;
-        entry.inline = Some(decompress_cold_bytes(inline)?);
+        entry.inline = Some(decode_compressed_inline(inline, entry.size)?);
         entry.inline_compressed = false;
     }
     let Some(current) = entry.content_hash.as_deref() else {
@@ -1038,6 +1038,12 @@ fn prepare_entry_for_persist(
                     format!("document body {current} has no durable or verified fallback bytes"),
                 )
             })?;
+            verify_body_bytes(
+                expected,
+                entry.size,
+                &fallback,
+                "legacy fallback document body",
+            )?;
             let stored = object_store.put_document_bytes(&fallback)?;
             if stored != current {
                 return Err(GraphStoreError::new(
@@ -1105,6 +1111,31 @@ fn verify_entry_bodies_present(
         }
     }
     Ok(())
+}
+
+/// A legacy zstd frame can omit its content size. Bound the stream even when
+/// the envelope supplies a size, and read one extra byte to detect overflow.
+fn decode_compressed_inline(bytes: &[u8], expected_size: u64) -> GraphStoreResult<Vec<u8>> {
+    if bytes.len() > MAX_DOC_STRING_BYTES || expected_size > MAX_DOC_STRING_BYTES as u64 {
+        return Err(invalid_entry(
+            "inline body exceeds the canonical byte limit",
+        ));
+    }
+    let decode_error =
+        |error: std::io::Error| GraphStoreError::new("cold_object_decompress", error.to_string());
+    let decoder = zstd::stream::read::Decoder::new(bytes).map_err(decode_error)?;
+    let mut body = Vec::new();
+    decoder
+        .take(expected_size + 1)
+        .read_to_end(&mut body)
+        .map_err(decode_error)?;
+    if body.len() as u64 != expected_size {
+        return Err(GraphStoreError::new(
+            "doc_tree_body_address_mismatch",
+            "decoded inline document size differs from its declared size",
+        ));
+    }
+    Ok(body)
 }
 
 fn verify_body(entry: &DocEntry, body: &[u8], context: &str) -> GraphStoreResult<()> {
@@ -1390,7 +1421,7 @@ fn validate_legacy_entry(entry: &DocEntry) -> GraphStoreResult<()> {
         .map(Hash::parse_prefixed)
         .transpose()?;
     if let Some(inline) = entry.inline.as_deref() {
-        if inline.len() > MAX_DOC_STRING_BYTES {
+        if inline.len() > MAX_DOC_STRING_BYTES || entry.size > MAX_DOC_STRING_BYTES as u64 {
             return Err(invalid_entry(
                 "legacy inline body exceeds the bounded import limit",
             ));
@@ -1694,6 +1725,69 @@ mod tests {
             Some(expected_large_hash.as_str())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_inline_decode_obeys_the_declared_size_and_refuses_unverified_admission() {
+        let (dir, store) = temp_store("doc-tree-bounded-inline");
+        let bytes = b"original legacy document";
+        let mut entry = DocEntry {
+            content_hash: Some(content_hash_bytes(bytes)),
+            inline: Some(zstd::stream::encode_all(bytes.as_slice(), 0).unwrap()),
+            inline_compressed: true,
+            size: bytes.len() as u64,
+            real_path: None,
+            tier: ColdTierKind::Cold,
+            created_ms: 1,
+            gist: None,
+            previous_hashes: Vec::new(),
+            history_elided_count: 0,
+        };
+        let path = PathKey::from_slash_path("docs/body").unwrap();
+        let open = |entry: &DocEntry| {
+            LegacyDocTree::decode_legacy_json(&serde_json::to_vec(&[("docs/body", entry)]).unwrap())
+        };
+        assert_eq!(
+            open(&entry)
+                .unwrap()
+                .resolve_body(&path, &store)
+                .unwrap()
+                .unwrap(),
+            bytes
+        );
+
+        entry.size -= 1;
+        let mut short = open(&entry).unwrap();
+        assert_eq!(
+            short.resolve_body(&path, &store).unwrap_err().code,
+            "doc_tree_body_address_mismatch"
+        );
+        assert!(short.publish(&store, test_meta(1)).is_err());
+        entry.size = MAX_DOC_STRING_BYTES as u64 + 1;
+        assert!(open(&entry).is_err());
+
+        entry.size = bytes.len() as u64;
+        entry.content_hash = Some(content_hash_bytes(b"other durable identity"));
+        let mut wrong = open(&entry).unwrap();
+        assert_eq!(
+            wrong.publish(&store, test_meta(2)).unwrap_err().code,
+            "doc_tree_body_address_mismatch"
+        );
+        assert!(store
+            .get_document_bytes_read_only(&content_hash_bytes(bytes))
+            .unwrap()
+            .is_none());
+        entry.content_hash = Some(content_hash_bytes(bytes));
+        let mut valid = open(&entry).unwrap();
+        valid.publish(&store, test_meta(3)).unwrap();
+        assert_eq!(
+            store
+                .get_document_bytes_read_only(&content_hash_bytes(bytes))
+                .unwrap()
+                .unwrap(),
+            bytes
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
