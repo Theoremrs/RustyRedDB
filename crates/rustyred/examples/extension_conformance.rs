@@ -139,11 +139,14 @@ fn qualify_boolean_or() -> LawEvidence {
     assert!(!reference(&[false, false]));
     assert!(reference(&[false, true]));
     for a in values {
+        assert_eq!(reference(&[false, a]), a);
+        assert_eq!(reference(&[a, false]), a);
         for b in values {
+            assert_eq!(reference(&[a, b]), reference(&[b, a]));
             for c in values {
-                let left = (a | b) | c;
-                assert_eq!(left, a | (b | c));
-                assert_eq!(a | b, b | a);
+                let left = reference(&[reference(&[a, b]), c]);
+                let right = reference(&[a, reference(&[b, c])]);
+                assert_eq!(left, right);
                 let sample = [a, b, c];
                 assert_eq!(reference(&sample), reordered(&sample));
                 properties.extend(sample.map(u8::from));
