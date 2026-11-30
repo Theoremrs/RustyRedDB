@@ -233,7 +233,10 @@ fn graph_history_v4_boundary_never_invents_a_header() -> GraphStoreResult<()> {
         let mut legacy = state.to_bytes()?;
         // Exact preserved v4 layout: v5 inserts its optional root immediately
         // before the unchanged mutation-log tail. This fixture restores v4.
-        let offset = legacy.len() - state.mutation_log.encode_tail()?.len() - 1;
+        let JournalMutationLog::Inline(log) = &state.mutation_log else {
+            panic!("v5 fixture must use the inline log");
+        };
+        let offset = legacy.len() - log.encode_tail()?.len() - 1;
         assert_eq!(legacy.remove(offset), 0);
         legacy[1] = MUTATION_LOG_REDCORE_JOURNAL_STATE_VERSION;
         assert_eq!(RedCoreJournalState::from_bytes(&legacy)?.history_root, None);

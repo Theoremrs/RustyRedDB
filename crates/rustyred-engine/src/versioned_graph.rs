@@ -6423,10 +6423,35 @@ pub(crate) fn collect_tree_entries(
     store: &dyn ChunkStore,
     tree: &GraphProllyTree,
 ) -> GraphStoreResult<Vec<GraphTreeEntry>> {
+    collect_tree_entries_with_reader(&mut ProllyReader::new(store), tree)
+}
+
+pub(crate) fn collect_tree_entries_bounded(
+    store: &dyn ChunkStore,
+    tree: &GraphProllyTree,
+    byte_limit: usize,
+    validate_node: fn(&StoredProllyNode) -> GraphStoreResult<()>,
+) -> GraphStoreResult<Vec<GraphTreeEntry>> {
     let mut reader = ProllyReader::new(store);
+    reader.byte_limit = Some(byte_limit);
+    reader.validate_node = Some(validate_node);
+    collect_tree_entries_with_reader(&mut reader, tree)
+}
+
+fn collect_tree_entries_with_reader(
+    reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
+    tree: &GraphProllyTree,
+) -> GraphStoreResult<Vec<GraphTreeEntry>> {
     let mut entries = Vec::with_capacity(tree.entries_total);
     let mut visited = HashSet::new();
-    collect_tree_entries_at_depth(&mut reader, tree.root, 0, &mut visited, &mut entries)?;
+    collect_tree_entries_at_depth(
+        reader,
+        tree.root,
+        0,
+        &mut visited,
+        &mut entries,
+        tree.entries_total,
+    )?;
     if entries.len() != tree.entries_total {
         return Err(GraphStoreError::new(
             "graph_tree_entry_count_mismatch",
@@ -6447,11 +6472,18 @@ fn collect_tree_entries_at_depth(
     depth: usize,
     visited: &mut HashSet<Hash>,
     out: &mut Vec<GraphTreeEntry>,
+    max_entries: usize,
 ) -> GraphStoreResult<(String, String, usize)> {
     guard_repository_tree_visit(&address, depth, visited)?;
     let node = reader.read(address)?;
     match node.as_ref() {
         StoredProllyNode::Leaf(entries) => {
+            if entries.len() > max_entries - out.len() {
+                return Err(GraphStoreError::new(
+                    "graph_tree_entry_count_mismatch",
+                    "traversal encountered more entries than the tree descriptor declares",
+                ));
+            }
             out.extend(entries.iter().cloned());
             Ok((
                 node.first_key().to_string(),
@@ -6462,8 +6494,14 @@ fn collect_tree_entries_at_depth(
         StoredProllyNode::Parent(children) => {
             let mut total = 0usize;
             for child in children {
-                let (first_key, last_key, entries_total) =
-                    collect_tree_entries_at_depth(reader, child.hash, depth + 1, visited, out)?;
+                let (first_key, last_key, entries_total) = collect_tree_entries_at_depth(
+                    reader,
+                    child.hash,
+                    depth + 1,
+                    visited,
+                    out,
+                    max_entries,
+                )?;
                 if first_key != child.first_key
                     || last_key != child.last_key
                     || entries_total != child.entries_total

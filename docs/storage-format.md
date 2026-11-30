@@ -36,3 +36,13 @@ The scoped key and request preimages each start with an ASCII domain and a zero 
 | `rustyred.command-request.v1` | Raw scoped key hash, UTF-8 expected database ID, big-endian u64 expected transaction, optional raw logical commit, optional raw logical tree root, one-byte record codec version, UTF-8 reducer name, big-endian u32 reducer version, raw argument digest |
 
 Absent hashes occupy zero-length fields. No receipt expiry, epoch reset, provider execution or cross-owner transaction is encoded. Older compaction walkers refuse the unknown root. Use a reader/writer that understands `operations` after the first command, and retain the accepted file and receipt history across any rollback. No automatic conversion of earlier databases is required.
+
+## Native RedCore retention compatibility
+
+The journal frame format and native file header are independent of the RedCore state version. Standalone RedCore continues writing version 5 and reads versions 1 through 5. It also reads version 7, whose fixed 104-byte descriptor replaces the inline mutation log after the optional logical history root. Version 6 remains reserved for the browser page-manifest format.
+
+The version 7 descriptor stores the base transaction, base root, retained count, mutation index root, page count, decoded page byte total, first retained sequence, and first retained transaction, in that order. Unsigned integers are little-endian. Counts are u32, transaction and sequence positions and byte totals are u64, and roots are raw 32-byte hashes. The Prolly index uses `mutation/{transaction:016x}/{bucket:016x}` keys, with lowercase hexadecimal digits and 32 sequence positions per bucket. Each leaf names a page at the hash of its bytes. A page begins with domain 19 and version 1, followed by the existing inline log codec. The first page may retain a physical prefix that precedes the first retained position.
+
+A native mount reconstructs at most 10,000 retained entries. Reads admit up to 8 MiB of decoded index chunks, 64 MiB per page, and 128 MiB plus 460,000 bytes across pages. Native compaction preserves the typed index and its pages after validating the complete retained window. Corrupt or missing retained data prevents mount and compaction. A cold point reader only decodes the descriptor because it reads individual graph records.
+
+On a mounted version 7 database, reads, retained changes and compaction are available. A graph commit returns `redcore_v7_graph_write_unsupported` until version 7 publication is implemented. Keep version 7 files with a reader that understands paged mutation retention.
