@@ -218,6 +218,19 @@ impl<'g, G: GraphRead> MemoryDocumentLens<'g, G> {
                         .collect();
                     break;
                 };
+                let invalid_cursor = page.resume_after.as_ref().is_some_and(|cursor| {
+                    let (key, row_id) = cursor;
+                    key < &lower
+                        || key >= &upper
+                        || page.rows.last() != Some(row_id)
+                        || after.as_ref().is_some_and(|previous| cursor >= previous)
+                });
+                if page.rows.len() > candidate_limit || invalid_cursor {
+                    return Err(GraphStoreError::new(
+                        "memory_document_ordered_page_invalid",
+                        "registered memory-document access method returned invalid page bounds",
+                    ));
+                }
                 let remaining = limit - nodes.len();
                 nodes.reserve(page.rows.len().min(remaining));
                 nodes.extend(page.rows.into_iter().filter_map(&resolve).take(remaining));
