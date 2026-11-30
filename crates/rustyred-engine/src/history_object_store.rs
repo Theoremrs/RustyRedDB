@@ -33,6 +33,38 @@ pub enum ChunkPublishDisposition {
     AlreadyPresent,
 }
 
+/// Failure of a conditional immutable create. Only a verified receipt is
+/// affirmative evidence that this namespace can resolve the requested bytes.
+#[derive(Debug, thiserror::Error)]
+pub enum ChunkPublicationError {
+    /// Local validation failed before submitting any write.
+    #[error("{0}")]
+    Refused(GraphStoreError),
+    /// The returned object or response failed the required length or digest checks.
+    #[error("{0}")]
+    Integrity(GraphStoreError),
+    /// The store may have accepted the bytes. Replaying the same content
+    /// address and payload will either verify the object or return a new error.
+    #[error("immutable publication at {address} is unresolved: {cause}")]
+    Unknown {
+        address: Hash,
+        cause: GraphStoreError,
+    },
+}
+
+impl From<ChunkPublicationError> for GraphStoreError {
+    fn from(error: ChunkPublicationError) -> Self {
+        match error {
+            ChunkPublicationError::Refused(error) | ChunkPublicationError::Integrity(error) => {
+                error
+            }
+            ChunkPublicationError::Unknown { .. } => {
+                GraphStoreError::new("history_chunk_publication_unknown", error.to_string())
+            }
+        }
+    }
+}
+
 #[async_trait]
 pub trait PublishByChunkHash: Send + Sync {
     async fn put_if_absent(
@@ -170,6 +202,52 @@ impl S3CompatibleChunkPublisher {
             .map(Some)
     }
 
+    /// Create content once or verify a previously created object.
+    /// Any transport failure after dispatch leaves the result unresolved,
+    /// including failure to read a conflicting object.
+    pub async fn create_or_verify(
+        &self,
+        address: Hash,
+        bytes: &[u8],
+    ) -> Result<ChunkPublishReceipt, ChunkPublicationError> {
+        require_address(address, bytes).map_err(ChunkPublicationError::Refused)?;
+        let path = self
+            .path_for(address)
+            .map_err(ChunkPublicationError::Refused)?;
+        let unresolved = |error| ChunkPublicationError::Unknown {
+            address,
+            cause: object_store_error(error),
+        };
+        let options = PutOptions {
+            mode: PutMode::Create,
+            ..PutOptions::default()
+        };
+        let (disposition, e_tag) = match self
+            .store
+            .put_opts(&path, bytes.to_vec().into(), options)
+            .await
+        {
+            Ok(result) => (ChunkPublishDisposition::Published, result.e_tag),
+            Err(ObjectStoreError::AlreadyExists { .. }) => {
+                let response = self.store.get(&path).await.map_err(unresolved)?;
+                let e_tag = response.meta.e_tag.clone();
+                let expected = 0..bytes.len() as u64;
+                if response.meta.size != expected.end {
+                    return Err(ChunkPublicationError::Integrity(invalid_range()));
+                }
+                verify_existing(response, bytes, address).await?;
+                (ChunkPublishDisposition::AlreadyPresent, e_tag)
+            }
+            Err(error) => return Err(unresolved(error)),
+        };
+        Ok(ChunkPublishReceipt {
+            address,
+            key: path.to_string(),
+            disposition,
+            e_tag,
+        })
+    }
+
     fn path_for(&self, address: Hash) -> GraphStoreResult<Path> {
         Path::parse(self.key_for(address)).map_err(object_store_error)
     }
@@ -182,36 +260,9 @@ impl PublishByChunkHash for S3CompatibleChunkPublisher {
         address: Hash,
         bytes: &[u8],
     ) -> GraphStoreResult<ChunkPublishReceipt> {
-        require_address(address, bytes)?;
-        let path = self.path_for(address)?;
-        let options = PutOptions {
-            mode: PutMode::Create,
-            ..PutOptions::default()
-        };
-        let (disposition, e_tag) = match self
-            .store
-            .put_opts(&path, bytes.to_vec().into(), options)
+        self.create_or_verify(address, bytes)
             .await
-        {
-            Ok(result) => (ChunkPublishDisposition::Published, result.e_tag),
-            Err(ObjectStoreError::AlreadyExists { .. }) => {
-                let response = self.store.get(&path).await.map_err(object_store_error)?;
-                let e_tag = response.meta.e_tag.clone();
-                let expected = 0..bytes.len() as u64;
-                if response.meta.size != expected.end {
-                    return Err(invalid_range());
-                }
-                collect_verified(response, expected, address, bytes.len()).await?;
-                (ChunkPublishDisposition::AlreadyPresent, e_tag)
-            }
-            Err(error) => return Err(object_store_error(error)),
-        };
-        Ok(ChunkPublishReceipt {
-            address,
-            key: path.to_string(),
-            disposition,
-            e_tag,
-        })
+            .map_err(Into::into)
     }
 
     async fn get_verified(&self, address: Hash) -> GraphStoreResult<Option<Vec<u8>>> {
@@ -252,6 +303,40 @@ pub async fn publish_history_interval(
         receipts.push(publisher.put_if_absent(*address, &bytes).await?);
     }
     Ok(receipts)
+}
+
+// The submitter's bytes already hashed to the requested address. Comparing
+// each response frame with that slice avoids a second full allocation.
+async fn verify_existing(
+    response: GetResult,
+    expected: &[u8],
+    address: Hash,
+) -> Result<(), ChunkPublicationError> {
+    if response.range != (0..expected.len() as u64) {
+        return Err(ChunkPublicationError::Integrity(invalid_range()));
+    }
+    let mut remaining = expected;
+    let mut stream = response.into_stream();
+    while let Some(part) =
+        stream
+            .try_next()
+            .await
+            .map_err(|error| ChunkPublicationError::Unknown {
+                address,
+                cause: object_store_error(error),
+            })?
+    {
+        remaining = remaining.strip_prefix(part.as_ref()).ok_or_else(|| {
+            ChunkPublicationError::Integrity(GraphStoreError::new(
+                "history_chunk_hash_mismatch",
+                "stored bytes differ from the submitted content address",
+            ))
+        })?;
+    }
+    if !remaining.is_empty() {
+        return Err(ChunkPublicationError::Integrity(invalid_range()));
+    }
+    Ok(())
 }
 
 fn invalid_range() -> GraphStoreError {
