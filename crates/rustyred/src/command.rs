@@ -306,16 +306,45 @@ impl Database {
         expected: &DatabaseBasis,
         command: &C,
     ) -> Result<CommandOutcome, CommandError> {
+        self.apply_command(id, Some(expected), command)
+    }
+
+    /// Apply a delivered command once within this database. Give each message a
+    /// stable producer namespace and key, and include its source preconditions in
+    /// its argument digest. A new message evaluates against the current value.
+    /// Redelivery returns the original receipt, even after other messages commit.
+    /// The receiver's changes and receipt share the native catalog transaction.
+    /// A sender can acknowledge the message after observing that receipt.
+    pub fn receive_command<C: EmbeddedCommand>(
+        &mut self,
+        id: &OperationId,
+        command: &C,
+    ) -> Result<CommandOutcome, CommandError> {
+        self.apply_command(id, None, command)
+    }
+
+    fn apply_command<C: EmbeddedCommand>(
+        &mut self,
+        id: &OperationId,
+        expected: Option<&DatabaseBasis>,
+        command: &C,
+    ) -> Result<CommandOutcome, CommandError> {
         let db = self.reliable_writer_id().map_err(CommandError::Rejected)?;
         validate_name(C::NAME).map_err(CommandError::Rejected)?;
         let key = id.scoped_key(db);
-        let digest = request_digest(
-            key,
-            expected,
-            C::NAME,
-            C::VERSION,
-            command.argument_digest(),
-        );
+        let arguments = command.argument_digest();
+        let digest = match expected {
+            Some(basis) => request_digest(key, basis, C::NAME, C::VERSION, arguments),
+            None => framed_hash(
+                b"rustyred.inbox-request.v1",
+                &[
+                    key.as_bytes(),
+                    C::NAME.as_bytes(),
+                    &C::VERSION.to_be_bytes(),
+                    arguments.as_bytes(),
+                ],
+            ),
+        };
         if let Some(stored) = self
             .engine()
             .lookup_committed_operation(key)
@@ -334,7 +363,7 @@ impl Database {
         }
 
         let value = self.value().map_err(CommandError::Rejected)?;
-        if value.basis() != expected {
+        if expected.is_some_and(|basis| value.basis() != basis) {
             return Err(CommandError::Conflict(Error::new(
                 ErrorKind::Storage,
                 "command_basis_conflict",
@@ -344,6 +373,7 @@ impl Database {
         let transition = command
             .evaluate(&value, id)
             .map_err(CommandError::Rejected)?;
+        let database_id = value.basis().database_id().to_owned();
         drop(value);
         let (mutations, result) = transition.into_batch().map_err(CommandError::Rejected)?;
         let mut stored = self
@@ -352,7 +382,7 @@ impl Database {
             .commit_operation(key, digest, result, mutations)
             .map_err(CommandError::publication)?;
         let maintenance = stored.maintenance_failure.take();
-        let receipt = CommandReceipt::from_stored(expected.database_id(), id, stored);
+        let receipt = CommandReceipt::from_stored(&database_id, id, stored);
         Ok(match maintenance {
             Some(error) => CommandOutcome::CommittedWithMaintenanceFailure {
                 receipt,
