@@ -1016,6 +1016,10 @@ impl GraphRead for FoldGraphStore {
         self.graph_store().get_node_record_including_tombstone(id)
     }
 
+    fn stored_node_version(&self, id: &str) -> Option<u64> {
+        self.graph_store().stored_node_version(id)
+    }
+
     fn has_historical_node_id(&self, id: &str) -> bool {
         self.graph_store().has_historical_node_id(id)
     }

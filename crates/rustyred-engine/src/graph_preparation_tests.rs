@@ -25,6 +25,39 @@ fn incoming() -> GraphMutationBatch {
 }
 
 #[test]
+fn atomic_node_version_batch_refuses_stale_before_preparing() -> GraphStoreResult<()> {
+    let mut store = RedCoreGraphStore::memory();
+    let prior = store.commit_batch(incoming())?.writes[0].version;
+    let calls = Arc::new(AtomicUsize::new(0));
+    store.attach_batch_preparer(append_derived(calls.clone()));
+    let stale = BTreeMap::from([("target".to_string(), prior + 1)]);
+    let cursor = store.sync_cursor();
+    assert!(!GraphAtomic::commit_node_version_batch_atomic(
+        &mut store,
+        &stale,
+        incoming(),
+    )?);
+    assert_eq!(store.sync_cursor(), cursor);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let exact = BTreeMap::from([("target".to_string(), prior), ("derived".to_string(), 0)]);
+    assert!(GraphAtomic::commit_node_version_batch_atomic(
+        &mut store,
+        &exact,
+        incoming(),
+    )?);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(store.get_node("derived")?.is_some());
+    assert!(!GraphAtomic::commit_node_version_batch_atomic(
+        &mut store,
+        &exact,
+        incoming(),
+    )?);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
 fn prepared_batch_runs_once_and_retains_final_checked_mutations() -> GraphStoreResult<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut store = RedCoreGraphStore::memory();

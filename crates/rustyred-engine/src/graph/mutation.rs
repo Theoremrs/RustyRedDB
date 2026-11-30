@@ -3,10 +3,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::graph::capability::GraphStore;
+use crate::graph::capability::{GraphRead, GraphStore};
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::graph::record::{EdgeRecord, NodeRecord};
 use crate::hash::Hash;
+
+/// A condition requiring the node to be absent from ordinary point reads.
+pub const ABSENT_NODE_VERSION: u64 = 0;
+
+/// Check node version conditions against one graph view.
+///
+/// Zero matches missing, tombstoned, or TTL-expired nodes. A nonzero value
+/// compares the version of an untombstoned stored node, including an expired
+/// node. The empty map has no conditions.
+///
+/// For atomic writes hold the writer's exclusive access across both the check
+/// and publication, or use [`crate::GraphAtomic::commit_node_version_batch_atomic`].
+pub fn node_versions_hold<S: GraphRead + ?Sized>(
+    store: &S,
+    expected: &BTreeMap<String, u64>,
+) -> bool {
+    expected.iter().all(|(id, version)| match *version {
+        ABSENT_NODE_VERSION => store.get_node(id).is_none_or(|node| node.tombstone),
+        version => store.stored_node_version(id) == Some(version),
+    })
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct GraphWriteResult {

@@ -2330,6 +2330,10 @@ impl GraphRead for InMemoryGraphStore {
         InMemoryGraphStore::get_node_record_including_tombstone(self, id)
     }
 
+    fn stored_node_version(&self, id: &str) -> Option<u64> {
+        self.get_node_including_expired(id).map(|node| node.version)
+    }
+
     fn has_historical_node_id(&self, id: &str) -> bool {
         InMemoryGraphStore::has_historical_node_id(self, id)
     }
