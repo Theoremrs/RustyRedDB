@@ -202,6 +202,9 @@ class SharedDatabase {
   getNode(id) {
     return this._call('getNode', { id })
   }
+  getNodeProperty(id, property) {
+    return this._call('getNodeProperty', { id, property })
+  }
   getEdge(id) {
     return this._call('getEdge', { id })
   }
