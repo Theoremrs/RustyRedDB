@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rustyred_thg_core::{
-    GraphStoreError, InMemoryGraphStore, NeighborHit, NeighborQuery, NodeQuery, NodeRecord,
+    GraphRead, GraphStoreError, InMemoryGraphStore, NeighborHit, NeighborQuery, NodeQuery,
+    NodeRecord,
 };
 use serde_json::{json, Map, Value};
 
@@ -19,6 +21,16 @@ use crate::read_gate::{neighbor_direction, node_matches_pattern};
 pub trait CypherGraph {
     fn get_node(&self, id: &str) -> Result<Option<NodeRecord>, GraphStoreError>;
     fn query_nodes(&self, query: NodeQuery) -> Result<Vec<NodeRecord>, GraphStoreError>;
+
+    /// Lend the same matching records and order as `query_nodes`. Adapters
+    /// that cannot lend records keep using their existing owned query.
+    fn matching_node_refs(
+        &self,
+        _query: &NodeQuery,
+    ) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        None
+    }
+
     fn neighbors(&self, query: NeighborQuery) -> Result<Vec<NeighborHit>, GraphStoreError>;
     fn graph_version(&self) -> Result<u64, GraphStoreError>;
 }
@@ -143,13 +155,13 @@ pub fn explain_read(parsed: &ParsedCypher, steering: Option<&PlanSteeringState>)
 }
 
 #[derive(Clone)]
-struct Binding {
-    nodes: BTreeMap<String, NodeRecord>,
+struct Binding<'a> {
+    nodes: BTreeMap<String, Cow<'a, NodeRecord>>,
     path_nodes: BTreeMap<String, Vec<String>>,
     path_rels: BTreeMap<String, Vec<String>>,
 }
 
-impl Binding {
+impl Binding<'_> {
     fn new() -> Self {
         Self {
             nodes: BTreeMap::new(),
@@ -271,7 +283,7 @@ fn is_aggregate_item(item: &ReturnItem) -> bool {
 
 fn shape_bindings(
     parsed: &ParsedCypher,
-    bindings: &[Binding],
+    bindings: &[Binding<'_>],
 ) -> Result<Vec<Map<String, Value>>, CypherError> {
     if let Some(with) = &parsed.with_clause {
         let rows = apply_with(with, bindings);
@@ -286,7 +298,7 @@ fn shape_bindings(
         .collect()
 }
 
-fn apply_with(with: &WithClause, bindings: &[Binding]) -> Vec<Map<String, Value>> {
+fn apply_with(with: &WithClause, bindings: &[Binding<'_>]) -> Vec<Map<String, Value>> {
     let group_keys: Vec<String> = with
         .items
         .iter()
@@ -345,7 +357,10 @@ fn apply_with(with: &WithClause, bindings: &[Binding]) -> Vec<Map<String, Value>
     }
 }
 
-fn apply_return_aggregate(parsed: &ParsedCypher, bindings: &[Binding]) -> Vec<Map<String, Value>> {
+fn apply_return_aggregate(
+    parsed: &ParsedCypher,
+    bindings: &[Binding<'_>],
+) -> Vec<Map<String, Value>> {
     let mut group_keys = Vec::new();
     let mut aggs = Vec::new();
     for item in &parsed.returns {
@@ -403,7 +418,7 @@ fn collect_return_agg_spec(
     }
 }
 
-fn fill_return_source(item: &ReturnItem, binding: &Binding, row: &mut Map<String, Value>) {
+fn fill_return_source(item: &ReturnItem, binding: &Binding<'_>, row: &mut Map<String, Value>) {
     match item {
         ReturnItem::Aliased { item, alias } => match item.as_ref() {
             ReturnItem::Aggregate {
@@ -476,7 +491,7 @@ fn agg_source_key(binding: &Option<String>, key: &Option<String>) -> Option<Stri
     }
 }
 
-fn field_value(binding: &Binding, name: &str, key: Option<&str>) -> Value {
+fn field_value(binding: &Binding<'_>, name: &str, key: Option<&str>) -> Value {
     match key {
         Some(key) => binding
             .nodes
@@ -486,7 +501,7 @@ fn field_value(binding: &Binding, name: &str, key: Option<&str>) -> Value {
         None => binding
             .nodes
             .get(name)
-            .map(node_value)
+            .map(|node| node_value(node))
             .unwrap_or(Value::Null),
     }
 }
@@ -502,28 +517,38 @@ struct ExecMeta {
     plan_operation: String,
 }
 
-fn execute_node<G: CypherGraph>(
-    store: &G,
+fn execute_node<'a, G: CypherGraph>(
+    store: &'a G,
     parsed: &ParsedCypher,
     node: &NodePattern,
     budget: usize,
-) -> Result<(Vec<Binding>, ExecMeta), CypherError> {
-    let query = node_query_for(node, parsed.eq_filter().as_ref(), budget);
-    let mut nodes = store.query_nodes(query)?;
-    nodes.retain(|record| node_matches_pattern(record, node.label.as_deref(), &node.properties));
-    if let Some(filter) = parsed.eq_filter() {
-        nodes.retain(|record| node_matches_filter(record, &filter));
-    }
+) -> Result<(Vec<Binding<'a>>, ExecMeta), CypherError> {
+    let filter = parsed.eq_filter();
+    let query = node_query_for(node, filter.as_ref(), budget);
+    let nodes: Box<dyn Iterator<Item = Cow<'a, NodeRecord>> + 'a> =
+        if let Some(nodes) = store.matching_node_refs(&query) {
+            Box::new(nodes.map(Cow::Borrowed))
+        } else {
+            Box::new(store.query_nodes(query)?.into_iter().map(Cow::Owned))
+        };
     let mut bindings = Vec::new();
-    for record in &nodes {
-        let mut binding = Binding::new();
-        binding.nodes.insert(node.binding.clone(), record.clone());
-        if !binding_allowed(parsed, &binding) {
+    let mut seed_count = 0;
+    for record in nodes {
+        if !node_matches_pattern(&record, node.label.as_deref(), &node.properties)
+            || filter
+                .as_ref()
+                .is_some_and(|filter| !node_matches_filter(&record, filter))
+        {
             continue;
         }
-        bindings.push(binding);
+        seed_count += 1;
         if bindings.len() >= budget {
-            break;
+            continue;
+        }
+        let mut binding = Binding::new();
+        binding.nodes.insert(node.binding.clone(), record);
+        if binding_allowed(parsed, &binding) {
+            bindings.push(binding);
         }
     }
     Ok((
@@ -533,8 +558,8 @@ fn execute_node<G: CypherGraph>(
             decision: None,
             selected: "node_scan".into(),
             native: "node_scan".into(),
-            cost: nodes.len() as f64,
-            seed_count: nodes.len(),
+            cost: seed_count as f64,
+            seed_count,
             edges_touched: 0,
             plan_operation: if node.label.is_some() || !node.properties.is_empty() {
                 "node_index_seek".into()
@@ -551,7 +576,7 @@ fn execute_edge<G: CypherGraph>(
     edge: &EdgePattern,
     steering: Option<&PlanSteeringState>,
     cap: usize,
-) -> Result<(Vec<Binding>, ExecMeta), CypherError> {
+) -> Result<(Vec<Binding<'static>>, ExecMeta), CypherError> {
     let left_filter = parsed
         .eq_filter()
         .filter(|filter| filter.binding == edge.left.binding);
@@ -621,7 +646,7 @@ fn expand_edge<G: CypherGraph>(
     edge: &EdgePattern,
     from_right: bool,
     cap: usize,
-) -> Result<(Vec<Binding>, usize, usize), CypherError> {
+) -> Result<(Vec<Binding<'static>>, usize, usize), CypherError> {
     let (seed_pat, target_pat, dirs) = if from_right {
         (
             &edge.right,
@@ -664,17 +689,17 @@ fn expand_edge<G: CypherGraph>(
                 if from_right {
                     binding
                         .nodes
-                        .insert(edge.right.binding.clone(), seed.clone());
+                        .insert(edge.right.binding.clone(), Cow::Owned(seed.clone()));
                     binding
                         .nodes
-                        .insert(edge.left.binding.clone(), target.clone());
+                        .insert(edge.left.binding.clone(), Cow::Owned(target.clone()));
                 } else {
                     binding
                         .nodes
-                        .insert(edge.left.binding.clone(), seed.clone());
+                        .insert(edge.left.binding.clone(), Cow::Owned(seed.clone()));
                     binding
                         .nodes
-                        .insert(edge.right.binding.clone(), target.clone());
+                        .insert(edge.right.binding.clone(), Cow::Owned(target.clone()));
                 }
                 if let Some(path) = &edge.path_binding {
                     let (left, right) = if from_right {
@@ -707,7 +732,7 @@ fn execute_chain<G: CypherGraph>(
     parsed: &ParsedCypher,
     chain: &EdgeChain,
     cap: usize,
-) -> Result<(Vec<Binding>, ExecMeta), CypherError> {
+) -> Result<(Vec<Binding<'static>>, ExecMeta), CypherError> {
     let seed_filter = parsed
         .eq_filter()
         .filter(|filter| filter.binding == chain.start.binding);
@@ -721,7 +746,7 @@ fn execute_chain<G: CypherGraph>(
         let mut binding = Binding::new();
         binding
             .nodes
-            .insert(chain.start.binding.clone(), seed.clone());
+            .insert(chain.start.binding.clone(), Cow::Owned(seed.clone()));
         if let Some(path) = &chain.path_binding {
             binding
                 .path_nodes
@@ -762,8 +787,8 @@ fn walk_chain<G: CypherGraph>(
     parsed: &ParsedCypher,
     chain: &EdgeChain,
     step_index: usize,
-    binding: &mut Binding,
-    named: &mut Vec<Binding>,
+    binding: &mut Binding<'static>,
+    named: &mut Vec<Binding<'static>>,
     edges_touched: &mut usize,
     cap: usize,
 ) -> Result<(), CypherError> {
@@ -796,7 +821,7 @@ fn walk_chain<G: CypherGraph>(
     for (target, path_nodes, path_rels) in endpoints {
         let mut next = binding.clone();
         next.nodes
-            .insert(step.target.binding.clone(), target.clone());
+            .insert(step.target.binding.clone(), Cow::Owned(target.clone()));
         if let Some(path) = &chain.path_binding {
             next.path_nodes
                 .entry(path.clone())
@@ -837,7 +862,7 @@ fn execute_var_length<G: CypherGraph>(
     parsed: &ParsedCypher,
     var: &EdgeVarLength,
     cap: usize,
-) -> Result<(Vec<Binding>, ExecMeta), CypherError> {
+) -> Result<(Vec<Binding<'static>>, ExecMeta), CypherError> {
     let seed_filter = parsed
         .eq_filter()
         .filter(|filter| filter.binding == var.from.binding);
@@ -861,8 +886,12 @@ fn execute_var_length<G: CypherGraph>(
         )?;
         for (target, path_nodes, path_rels) in endpoints {
             let mut binding = Binding::new();
-            binding.nodes.insert(var.from.binding.clone(), seed.clone());
-            binding.nodes.insert(var.to.binding.clone(), target);
+            binding
+                .nodes
+                .insert(var.from.binding.clone(), Cow::Owned(seed.clone()));
+            binding
+                .nodes
+                .insert(var.to.binding.clone(), Cow::Owned(target));
             if let Some(path) = &var.path_binding {
                 let mut nodes = vec![seed.id.clone()];
                 nodes.extend(path_nodes);
@@ -985,7 +1014,7 @@ fn expand_hop<G: CypherGraph>(
 
 fn project_binding(
     parsed: &ParsedCypher,
-    binding: &Binding,
+    binding: &Binding<'_>,
 ) -> Result<Map<String, Value>, CypherError> {
     let mut row = Map::new();
     for item in &parsed.returns {
@@ -1003,26 +1032,26 @@ fn project_binding(
     Ok(row)
 }
 
-fn resolve_order_value(binding: &Binding, expression: &str) -> Value {
+fn resolve_order_value(binding: &Binding<'_>, expression: &str) -> Value {
     if let Some((name, key)) = expression.split_once('.') {
         field_value(binding, name, Some(key))
     } else {
         binding
             .nodes
             .get(expression)
-            .map(node_value)
+            .map(|node| node_value(node))
             .unwrap_or(Value::Null)
     }
 }
 
-fn project_item(item: &ReturnItem, binding: &Binding) -> Result<(String, Value), CypherError> {
+fn project_item(item: &ReturnItem, binding: &Binding<'_>) -> Result<(String, Value), CypherError> {
     match item {
         ReturnItem::Variable(name) => Ok((
             name.clone(),
             binding
                 .nodes
                 .get(name)
-                .map(node_value)
+                .map(|node| node_value(node))
                 .unwrap_or(Value::Null),
         )),
         ReturnItem::Property {
@@ -1119,14 +1148,14 @@ fn node_matches_filter(node: &NodeRecord, filter: &PropertyFilter) -> bool {
     node.properties.get(&filter.key) == Some(&filter.value)
 }
 
-fn binding_allowed(parsed: &ParsedCypher, binding: &Binding) -> bool {
+fn binding_allowed(parsed: &ParsedCypher, binding: &Binding<'_>) -> bool {
     parsed
         .where_expr
         .as_ref()
         .is_none_or(|expr| eval_where(binding, expr) == Some(true))
 }
 
-fn eval_where(binding: &Binding, expr: &WhereExpr) -> Option<bool> {
+fn eval_where(binding: &Binding<'_>, expr: &WhereExpr) -> Option<bool> {
     match expr {
         WhereExpr::Cmp {
             binding: name,
@@ -1212,6 +1241,13 @@ impl CypherGraph for InMemoryGraphStore {
         Ok(InMemoryGraphStore::query_nodes(self, query))
     }
 
+    fn matching_node_refs(
+        &self,
+        query: &NodeQuery,
+    ) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        GraphRead::query_node_refs(self, query)
+    }
+
     fn neighbors(&self, query: NeighborQuery) -> Result<Vec<NeighborHit>, GraphStoreError> {
         Ok(InMemoryGraphStore::neighbors(self, query))
     }
@@ -1251,6 +1287,40 @@ mod tests {
     fn run(store: &InMemoryGraphStore, query: &str) -> ReadOutcome {
         let parsed = parse_cypher_pest(query, &BTreeMap::new()).unwrap();
         execute_read(store, &parsed, None, 200).unwrap()
+    }
+
+    #[test]
+    fn owned_query_adapter_preserves_filtering_and_row_budget() {
+        struct OwnedOnly(InMemoryGraphStore);
+
+        impl CypherGraph for OwnedOnly {
+            fn get_node(&self, id: &str) -> Result<Option<NodeRecord>, GraphStoreError> {
+                Ok(self.0.get_node(id).cloned())
+            }
+
+            fn query_nodes(&self, query: NodeQuery) -> Result<Vec<NodeRecord>, GraphStoreError> {
+                Ok(self.0.query_nodes(query))
+            }
+
+            fn neighbors(&self, query: NeighborQuery) -> Result<Vec<NeighborHit>, GraphStoreError> {
+                Ok(self.0.neighbors(query))
+            }
+
+            fn graph_version(&self) -> Result<u64, GraphStoreError> {
+                Ok(self.0.stats().version)
+            }
+        }
+
+        let parsed = parse_cypher_pest(
+            "MATCH (n:Person) WHERE n.n > 1 RETURN n.name",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let out = execute_read(&OwnedOnly(fixture()), &parsed, None, 1).unwrap();
+        assert_eq!(out.rows, vec![vec![json!("Grace")]]);
+        assert_eq!(out.seed_count, 3);
+        assert_eq!(out.total_available, 2);
+        assert!(out.truncated);
     }
 
     #[test]
