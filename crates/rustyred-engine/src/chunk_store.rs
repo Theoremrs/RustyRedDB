@@ -7,11 +7,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
-use std::time::Instant;
 
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::hash::Hash;
 use crate::versioned_graph::{DOMAIN_COMMIT, GRAPH_CHUNK_FORMAT_VERSION};
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub use std::time::Instant as RetainedChunkDeadline;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub use web_time::Instant as RetainedChunkDeadline;
 
 mod pins;
 pub(crate) use pins::{retained_chunk_missing, validate_publication_key, ChunkPins};
@@ -309,19 +313,23 @@ pub fn canonical_chunk_store_commit_hash(root: Hash, meta: &CommitMeta) -> Graph
 }
 
 /// Process-local token returned by a successful retained-chunk acquisition.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct RetainedChunkPin(u64);
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RetainedChunkPin {
+    // Deadline first keeps the retained pin table ordered by expiration.
+    deadline: RetainedChunkDeadline,
+    id: u64,
+}
 
 impl RetainedChunkPin {
     /// Allocate a process-local identifier for a backend's retained pin.
     /// The identifier only confers access after the backend records it.
-    pub fn allocate() -> GraphStoreResult<Self> {
+    pub fn allocate(deadline: RetainedChunkDeadline) -> GraphStoreResult<Self> {
         static NEXT_PIN: AtomicU64 = AtomicU64::new(1);
         NEXT_PIN
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
-            .map(Self)
+            .map(|id| Self { deadline, id })
             .map_err(|_| {
                 GraphStoreError::new(
                     "chunk_store_retained_pin_ids_exhausted",
@@ -505,7 +513,7 @@ pub trait ChunkStore: Send + Sync {
         &self,
         _address: Hash,
         _owner: &str,
-        _deadline: Instant,
+        _deadline: RetainedChunkDeadline,
     ) -> GraphStoreResult<RetainedChunkPin> {
         Err(retained_chunk_pins_unsupported())
     }
@@ -734,7 +742,7 @@ impl<S: ChunkStore + ?Sized> ChunkStore for ChunkPublicationWindow<S> {
         &self,
         address: Hash,
         owner: &str,
-        deadline: Instant,
+        deadline: RetainedChunkDeadline,
     ) -> GraphStoreResult<RetainedChunkPin> {
         self.store.retain_chunk_until(address, owner, deadline)
     }
@@ -1091,7 +1099,7 @@ impl ChunkStore for MemChunkStore {
         &self,
         address: Hash,
         owner: &str,
-        deadline: Instant,
+        deadline: RetainedChunkDeadline,
     ) -> GraphStoreResult<RetainedChunkPin> {
         let mut state = self.state.write().map_err(|_| poisoned())?;
         if !state.chunks.contains_key(&address) {
@@ -1388,8 +1396,8 @@ mod tests {
     use super::{
         canonical_chunk_store_commit_hash, canonical_chunk_store_commit_preimage,
         ChunkPublicationWindow, ChunkStore, ChunkStoreCatalog, ChunkStoreCompaction,
-        ChunkWriteReport, CommitMeta, CommittedRoot, MemChunkStore, RootCatalog,
-        DOMAIN_ROOT_CATALOG, ROOT_NAME_DOCUMENTS, ROOT_NAME_GRAPH, ROOT_NAME_REDCORE,
+        ChunkWriteReport, CommitMeta, CommittedRoot, MemChunkStore, RetainedChunkDeadline,
+        RootCatalog, DOMAIN_ROOT_CATALOG, ROOT_NAME_DOCUMENTS, ROOT_NAME_GRAPH, ROOT_NAME_REDCORE,
     };
     use crate::graph::error::{GraphStoreError, GraphStoreResult};
     use crate::hash::Hash;
@@ -1441,7 +1449,7 @@ mod tests {
 
     #[test]
     fn retained_chunk_pins_are_store_and_owner_scoped() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let first = MemChunkStore::new();
         let other = MemChunkStore::new();
@@ -1449,7 +1457,7 @@ mod tests {
         let bytes = b"retained memory chunk";
         let address = chunk_store_test_write(&first, bytes);
         assert_eq!(chunk_store_test_write(&other, bytes), address);
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = RetainedChunkDeadline::now() + Duration::from_secs(60);
         assert_eq!(
             unsupported
                 .retain_chunk_until(address, "reader", deadline)
@@ -1466,7 +1474,7 @@ mod tests {
         );
         assert_eq!(
             first
-                .retain_chunk_until(address, "reader", Instant::now())
+                .retain_chunk_until(address, "reader", RetainedChunkDeadline::now())
                 .unwrap_err()
                 .code,
             "chunk_store_retained_pin_deadline_elapsed"
@@ -1500,6 +1508,45 @@ mod tests {
         assert!(!first.release_retained_chunk(pin, "reader").unwrap());
         first.compact_reachable(None, &[]).unwrap();
         assert!(first.get(address).unwrap().is_none());
+    }
+
+    #[test]
+    fn retained_chunk_pins_refuse_the_live_cap_without_losing_active_data() {
+        use super::pins::MAX_RETAINED_CHUNK_PINS;
+        use std::time::Duration;
+
+        let store = MemChunkStore::new();
+        let bytes = b"active data at the cap";
+        let active = chunk_store_test_write(&store, bytes);
+        let refused = chunk_store_test_write(&store, b"outside the cap");
+        let deadline = RetainedChunkDeadline::now() + Duration::from_secs(60);
+        let pins = (0..MAX_RETAINED_CHUNK_PINS)
+            .map(|_| {
+                store
+                    .retain_chunk_until(active, "reader", deadline)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            store
+                .retain_chunk_until(refused, "reader", deadline)
+                .unwrap_err()
+                .code,
+            "chunk_store_retained_pin_limit"
+        );
+        store.compact_reachable(None, &[]).unwrap();
+        assert_eq!(
+            &*store
+                .read_retained_chunk(pins[0], "reader", bytes.len())
+                .unwrap(),
+            bytes
+        );
+        assert!(store.get(refused).unwrap().is_none());
+        for pin in pins {
+            assert!(store.release_retained_chunk(pin, "reader").unwrap());
+        }
+        store.compact_reachable(None, &[]).unwrap();
+        assert!(store.get(active).unwrap().is_none());
     }
 
     impl ChunkStore for FailOnceReleaseStore {

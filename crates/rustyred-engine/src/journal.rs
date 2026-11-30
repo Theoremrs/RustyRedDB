@@ -18,7 +18,7 @@ use crate::chunk_store::{
     compaction_root_changed, merge_catalog_updates, retained_chunk_missing,
     validate_publication_key, CatalogCommitResult, ChunkPins, ChunkStore, ChunkStoreCatalog,
     ChunkStoreCompaction, ChunkWriteReport, CommitMeta, CommittedRoot, CompactionReport,
-    RetainedChunkPin, RootCatalog,
+    RetainedChunkDeadline, RetainedChunkPin, RootCatalog,
 };
 use crate::file_lock::FileExt;
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
@@ -1175,7 +1175,7 @@ impl ChunkStore for JournalChunkStore {
         &self,
         address: Hash,
         owner: &str,
-        deadline: Instant,
+        deadline: RetainedChunkDeadline,
     ) -> GraphStoreResult<RetainedChunkPin> {
         let mut state = self.lock_state()?;
         ensure_usable(&state)?;
@@ -2963,7 +2963,11 @@ mod tests {
         store.write(&[(active, active_bytes)]).unwrap();
         let original_len = fs::metadata(&fixture.path).unwrap().len();
         let active_pin = store
-            .retain_chunk_until(active, "reader", Instant::now() + Duration::from_secs(60))
+            .retain_chunk_until(
+                active,
+                "reader",
+                RetainedChunkDeadline::now() + Duration::from_secs(60),
+            )
             .unwrap();
         assert_eq!(fs::metadata(&fixture.path).unwrap().len(), original_len);
         store.pin_in_flight(active).unwrap();
@@ -3003,11 +3007,11 @@ mod tests {
         let expiring = Hash::of(expiring_bytes);
         store.write(&[(expiring, expiring_bytes)]).unwrap();
         store.pin_in_flight(expiring).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = RetainedChunkDeadline::now() + Duration::from_millis(500);
         let expired_pin = store
             .retain_chunk_until(expiring, "reader", deadline)
             .unwrap();
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        thread::sleep(deadline.saturating_duration_since(RetainedChunkDeadline::now()));
         assert_eq!(
             store
                 .read_retained_chunk(expired_pin, "reader", 64)
@@ -3032,7 +3036,11 @@ mod tests {
         let store = JournalChunkStore::open(&fixture.path).unwrap();
         let (graph, catalog) = chunk_store_write_graph_catalog(&store, b"committed graph");
         let pin = store
-            .retain_chunk_until(graph, "reader", Instant::now() + Duration::from_secs(60))
+            .retain_chunk_until(
+                graph,
+                "reader",
+                RetainedChunkDeadline::now() + Duration::from_secs(60),
+            )
             .unwrap();
         store.claim_in_flight(graph).unwrap();
         store.inject_root_sync_failure_for_test(true, true);

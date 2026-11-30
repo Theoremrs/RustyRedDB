@@ -16,7 +16,9 @@ Reads are pinned to the catalog recovered at open. They are not a live view of a
 
 ## Process-local chunk retention
 
-An in-memory store or writable native journal can retain an admitted chunk for a named owner until a caller-supplied monotonic `Instant`. Clones of the same store share the pin. A retained read checks the owner, the deadline and the byte limit under the storage lock. The read fails after expiry even if another root or pin still retains the chunk. Compaction drops expired pins and preserves active ones under that same lock. Unsupported backends refuse explicitly.
+An in-memory store or writable native journal can retain an admitted chunk for a named owner until a caller-supplied monotonic `RetainedChunkDeadline`. Native targets use the standard monotonic clock and browser targets use `web-time`. Clones of the same store share the pins. A retained read checks the owner, the deadline and the byte limit under the storage lock. The read fails after expiry even if another root or pin still retains the chunk. Unsupported backends refuse explicitly.
+
+Each store admits up to 1,024 retained pins. Acquisition and compaction reclaim expired entries under the storage lock. At the limit, acquisition refuses without evicting active pins. Compaction preserves active pins.
 
 Owners can release their pins early. The pins end when the store is closed and are never written to disk. Ordinary pending pins, keyed publication pins and transaction claims keep their independent lifetimes. Writers continue to use those publication pins until the outcome is known. A journal with an unresolved durability barrier requires reopening before compaction.
 

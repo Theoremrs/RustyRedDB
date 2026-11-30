@@ -1,37 +1,31 @@
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{BTreeMap, HashMap};
 
-use super::RetainedChunkPin;
+use super::{RetainedChunkDeadline, RetainedChunkPin};
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::hash::Hash;
 
 const MAX_RETAINED_OWNER_BYTES: usize = 256;
+pub(super) const MAX_RETAINED_CHUNK_PINS: usize = 1024;
 
 /// Process-local pins protected by the store's mutation lock.
 #[derive(Debug, Default)]
 pub(crate) struct ChunkPins {
     pending: HashMap<Hash, usize>,
-    bound: HashMap<BindingKey, Binding>,
+    bound: HashMap<String, PublicationBinding>,
     claimed: HashMap<Hash, usize>,
-}
-
-#[derive(Debug, Eq, Hash, PartialEq)]
-enum BindingKey {
-    Publication(String),
-    Retention(RetainedChunkPin),
+    retained: BTreeMap<RetainedChunkPin, Retention>,
 }
 
 #[derive(Debug)]
-struct Binding {
+struct PublicationBinding {
     address: Hash,
     count: usize,
-    retention: Option<Retention>,
 }
 
 #[derive(Debug)]
 struct Retention {
+    address: Hash,
     owner: String,
-    deadline: Instant,
 }
 
 impl ChunkPins {
@@ -52,8 +46,7 @@ impl ChunkPins {
     }
 
     pub(crate) fn bind_pending(&mut self, address: Hash, key: &str) -> GraphStoreResult<()> {
-        let binding_key = BindingKey::Publication(key.to_owned());
-        let bound = self.bound.get(&binding_key);
+        let bound = self.bound.get(key);
         if let Some(bound) = bound {
             if bound.address != address {
                 return Err(GraphStoreError::new(
@@ -76,20 +69,17 @@ impl ChunkPins {
             .checked_add(1)
             .ok_or_else(pin_count_overflow)?;
         self.unpin_pending(address)?;
-        self.bound.insert(
-            binding_key,
-            Binding {
-                address,
-                count,
-                retention: None,
-            },
-        );
+        if let Some(bound) = self.bound.get_mut(key) {
+            bound.count = count;
+        } else {
+            self.bound
+                .insert(key.to_owned(), PublicationBinding { address, count });
+        }
         Ok(())
     }
 
     pub(crate) fn release_bound(&mut self, address: Hash, key: &str) -> GraphStoreResult<bool> {
-        let binding_key = BindingKey::Publication(key.to_owned());
-        let Some(bound) = self.bound.get_mut(&binding_key) else {
+        let Some(bound) = self.bound.get_mut(key) else {
             return Ok(false);
         };
         if bound.address != address {
@@ -103,7 +93,7 @@ impl ChunkPins {
         }
         bound.count -= 1;
         if bound.count == 0 {
-            self.bound.remove(&binding_key);
+            self.bound.remove(key);
         }
         Ok(true)
     }
@@ -112,7 +102,17 @@ impl ChunkPins {
         &mut self,
         address: Hash,
         owner: &str,
-        deadline: Instant,
+        deadline: RetainedChunkDeadline,
+    ) -> GraphStoreResult<RetainedChunkPin> {
+        self.retain_at(address, owner, deadline, RetainedChunkDeadline::now())
+    }
+
+    fn retain_at(
+        &mut self,
+        address: Hash,
+        owner: &str,
+        deadline: RetainedChunkDeadline,
+        now: RetainedChunkDeadline,
     ) -> GraphStoreResult<RetainedChunkPin> {
         if owner.trim().is_empty() || owner.len() > MAX_RETAINED_OWNER_BYTES {
             return Err(GraphStoreError::new(
@@ -120,26 +120,38 @@ impl ChunkPins {
                 format!("retained chunk owner must contain 1..={MAX_RETAINED_OWNER_BYTES} bytes"),
             ));
         }
-        if deadline <= Instant::now() {
+        if deadline <= now {
             return Err(GraphStoreError::new(
                 "chunk_store_retained_pin_deadline_elapsed",
                 "retained chunk deadline has already passed",
             ));
         }
-        let pin = RetainedChunkPin::allocate()?;
-        let retention = Retention {
-            owner: owner.to_owned(),
-            deadline,
-        };
-        self.bound.insert(
-            BindingKey::Retention(pin),
-            Binding {
+        self.reap_expired(now);
+        if self.retained.len() >= MAX_RETAINED_CHUNK_PINS {
+            return Err(GraphStoreError::new(
+                "chunk_store_retained_pin_limit",
+                format!("store has {MAX_RETAINED_CHUNK_PINS} active retained chunk pins"),
+            ));
+        }
+        let pin = RetainedChunkPin::allocate(deadline)?;
+        self.retained.insert(
+            pin,
+            Retention {
                 address,
-                count: 1,
-                retention: Some(retention),
+                owner: owner.to_owned(),
             },
         );
         Ok(pin)
+    }
+
+    fn reap_expired(&mut self, now: RetainedChunkDeadline) {
+        while self
+            .retained
+            .first_key_value()
+            .is_some_and(|(pin, _)| pin.deadline <= now)
+        {
+            self.retained.pop_first();
+        }
     }
 
     pub(crate) fn retained_address(
@@ -147,9 +159,8 @@ impl ChunkPins {
         pin: RetainedChunkPin,
         owner: &str,
     ) -> GraphStoreResult<Hash> {
-        let binding = self.retained_binding(pin, owner)?;
-        match binding {
-            Some((address, retention)) if Instant::now() < retention.deadline => Ok(address),
+        match self.retained_binding(pin, owner)? {
+            Some(retention) if RetainedChunkDeadline::now() < pin.deadline => Ok(retention.address),
             _ => Err(GraphStoreError::new(
                 "chunk_store_retained_pin_inactive",
                 "retained chunk pin is expired or absent",
@@ -165,41 +176,34 @@ impl ChunkPins {
         if self.retained_binding(pin, owner)?.is_none() {
             return Ok(false);
         }
-        Ok(self.bound.remove(&BindingKey::Retention(pin)).is_some())
+        Ok(self.retained.remove(&pin).is_some())
     }
 
     fn retained_binding(
         &self,
         pin: RetainedChunkPin,
         owner: &str,
-    ) -> GraphStoreResult<Option<(Hash, &Retention)>> {
-        let Some(binding) = self.bound.get(&BindingKey::Retention(pin)) else {
+    ) -> GraphStoreResult<Option<&Retention>> {
+        let Some(retention) = self.retained.get(&pin) else {
             return Ok(None);
         };
-        let retention = binding
-            .retention
-            .as_ref()
-            .expect("retention binding owns a deadline");
         if retention.owner != owner {
             return Err(GraphStoreError::new(
                 "chunk_store_retained_pin_owner_mismatch",
                 "retained chunk pin belongs to a different owner",
             ));
         }
-        Ok(Some((binding.address, retention)))
+        Ok(Some(retention))
     }
 
     pub(crate) fn preserve_for_compaction(&mut self, keep: &mut impl Extend<Hash>) {
-        let mut now = None;
-        self.bound.retain(|_, binding| {
-            binding
-                .retention
-                .as_ref()
-                .is_none_or(|retention| retention.deadline > *now.get_or_insert_with(Instant::now))
-        });
+        if !self.retained.is_empty() {
+            self.reap_expired(RetainedChunkDeadline::now());
+        }
         keep.extend(self.pending.keys().copied());
         keep.extend(self.claimed.keys().copied());
         keep.extend(self.bound.values().map(|binding| binding.address));
+        keep.extend(self.retained.values().map(|retention| retention.address));
     }
 
     pub(crate) fn anonymous_count(&self, address: Hash) -> usize {
@@ -209,7 +213,7 @@ impl ChunkPins {
     pub(crate) fn bound_count(&self, address: Hash) -> GraphStoreResult<usize> {
         self.bound
             .values()
-            .filter(|binding| binding.address == address && binding.retention.is_none())
+            .filter(|binding| binding.address == address)
             .try_fold(0usize, |count, binding| {
                 count
                     .checked_add(binding.count)
@@ -280,4 +284,29 @@ fn decrement_pin_count(
         pins.remove(&address);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn retained_chunk_pins_reap_on_acquisition_without_compaction() {
+        let mut pins = ChunkPins::default();
+        let address = Hash::of(b"steady retention");
+        let start = RetainedChunkDeadline::now();
+        let step = Duration::from_millis(1);
+        let mut previous = pins
+            .retain_at(address, "reader", start + step, start)
+            .unwrap();
+        for sequence in 1..=4096 {
+            let now = start + sequence * step;
+            let next = pins.retain_at(address, "reader", now + step, now).unwrap();
+            assert!(!pins.release_retained(previous, "reader").unwrap());
+            assert_eq!(pins.retained.len(), 1);
+            previous = next;
+        }
+        assert!(pins.release_retained(previous, "reader").unwrap());
+    }
 }
