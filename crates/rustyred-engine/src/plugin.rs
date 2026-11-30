@@ -9,6 +9,18 @@ use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::graph_store::RedCoreGraphStore;
 use crate::hooks::HookRegistration;
 
+mod conformance;
+use conformance::RegisteredExtension;
+pub use conformance::{
+    AdmittedOperator, Evaluation, ExtensionDescriptor, ExtensionPin, Fallback,
+    IncrementalCapability, LawContract, LawEvidence, OperatorDescriptor, OperatorPin, OperatorRole,
+    ReorderAdmission, ResourceLimits, ResultSemantics,
+};
+pub use rustyred_thg_derivation::{
+    registered_algebras, resolve_algebra_token, AlgebraClass, AlgebraDescriptor, DeterminismPolicy,
+    EqualityPolicy, LawProfile, OperationLaws,
+};
+
 pub type PluginOperationHandler = fn(PluginOperationContext<'_>, Value) -> GraphStoreResult<Value>;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -87,6 +99,7 @@ pub struct PluginRegistry {
     plugins: Vec<Arc<dyn RustyRedPlugin>>,
     operations: BTreeMap<String, PluginOperationRegistration>,
     access_methods: Vec<Arc<dyn AccessMethod>>,
+    extensions: BTreeMap<&'static str, RegisteredExtension>,
 }
 
 impl std::fmt::Debug for PluginRegistry {
@@ -113,7 +126,16 @@ impl PluginRegistry {
 
     pub fn register(&mut self, plugin: impl RustyRedPlugin + 'static) {
         let plugin = Arc::new(plugin);
-        for operation in plugin.operations() {
+        let operations = plugin.operations();
+        self.register_with_operations(plugin, operations);
+    }
+
+    fn register_with_operations(
+        &mut self,
+        plugin: Arc<dyn RustyRedPlugin>,
+        operations: Vec<PluginOperationRegistration>,
+    ) {
+        for operation in operations {
             self.insert_operation(operation);
         }
         self.access_methods.extend(plugin.access_methods());

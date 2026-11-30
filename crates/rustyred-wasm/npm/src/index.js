@@ -81,6 +81,9 @@ export class Database {
   getNode(id) {
     return this.#call('getNode', { id })
   }
+  getNodeProperty(id, property) {
+    return this.#call('getNodeProperty', { id, property })
+  }
   getEdge(id) {
     return this.#call('getEdge', { id })
   }

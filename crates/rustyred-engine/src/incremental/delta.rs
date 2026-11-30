@@ -18,6 +18,10 @@ use crate::query_receipt::{
 use crate::state::stable_hash;
 use crate::{now_ms, GraphStore, GraphStoreError, GraphStoreResult, NodeRecord};
 
+#[doc(hidden)]
+#[path = "path_view.rs"]
+pub mod path_view;
+
 pub const INCREMENTAL_INDEX_NODE_ID: &str = "incremental:derivation_index";
 pub const INCREMENTAL_INDEX_LABEL: &str = "IncrementalDerivationIndex";
 
@@ -165,7 +169,7 @@ pub fn install_rules<S: GraphStore + ?Sized>(
     store: &mut S,
     rules: &[Rule],
 ) -> GraphStoreResult<()> {
-    let mut index = load_index(store).unwrap_or_default();
+    let mut index = load_index_for_install(store)?;
     index.program = RuleProgram::from_rules(rules.to_vec());
     index.semiring = ProvenanceSemiringKind::Counting;
     save_index(store, &index)
@@ -176,7 +180,7 @@ pub fn install_rules_with_semiring<S: GraphStore + ?Sized>(
     rules: &[Rule],
     semiring: ProvenanceSemiringKind,
 ) -> GraphStoreResult<()> {
-    let mut index = load_index(store).unwrap_or_default();
+    let mut index = load_index_for_install(store)?;
     index.program = RuleProgram::from_rules(rules.to_vec());
     index.semiring = semiring;
     save_index(store, &index)
@@ -200,7 +204,7 @@ pub fn ensure_base_fact<S: GraphStore + ?Sized>(
     store: &mut S,
     fact_id: &str,
 ) -> GraphStoreResult<()> {
-    let mut index = load_index(store)?;
+    let mut index = load_index_for_write(store)?;
     index
         .facts
         .entry(fact_id.to_string())
@@ -255,7 +259,7 @@ pub fn record_justified_fact_with_relation<S: GraphStore + ?Sized>(
     base: bool,
     relation: Option<&str>,
 ) -> GraphStoreResult<()> {
-    let mut index = load_index(store)?;
+    let mut index = load_index_for_write(store)?;
     let premises_present = justification.premises.iter().all(|premise| {
         index
             .facts
@@ -308,7 +312,7 @@ pub fn apply_distinct_for_predicates<S: GraphStore + ?Sized>(
     if predicates.is_empty() {
         return Ok(());
     }
-    let mut index = load_index(store)?;
+    let mut index = load_index_for_write(store)?;
     let mut multiplicities: BTreeMap<String, Multiplicity> = BTreeMap::new();
     for (id, fact) in &index.facts {
         if let Some(pred) = fact_relation(id, fact) {
@@ -353,7 +357,7 @@ pub fn drop_derived_facts<S: GraphStore + ?Sized>(
     if fact_ids.is_empty() {
         return Ok(DerivationDelta::empty());
     }
-    let mut index = load_index(store)?;
+    let mut index = load_index_for_write(store)?;
     let before_present = index.present_set();
     let mut lost: BTreeSet<String> = BTreeSet::new();
     for id in fact_ids {
@@ -420,7 +424,7 @@ pub(crate) fn store_saturation_projection<S: GraphStore + ?Sized>(
     component_key: &str,
     fact_ids: BTreeSet<String>,
 ) -> GraphStoreResult<()> {
-    let mut index = load_index(store)?;
+    let mut index = load_index_for_write(store)?;
     if fact_ids.is_empty() {
         index.saturation_projections.remove(component_key);
     } else {
@@ -450,11 +454,36 @@ fn load_index<S: GraphStore + ?Sized>(store: &S) -> GraphStoreResult<DerivationI
     let Some(node) = store.get_node_record(INCREMENTAL_INDEX_NODE_ID) else {
         return Ok(DerivationIndex::default());
     };
-    let mut filtered = node.properties.clone();
-    if let Some(obj) = filtered.as_object_mut() {
-        obj.remove("last_receipt");
+    Ok(path_view::decode_owner(node)?.0)
+}
+
+fn load_index_for_install<S: GraphStore + ?Sized>(store: &S) -> GraphStoreResult<DerivationIndex> {
+    // Rule installation can recover an unreadable legacy index. The ownership
+    // check runs before decoding, so a managed checkpoint retains its guard.
+    match load_index_for_write(store) {
+        Err(error) if error.code == "invalid_derivation_index" => Ok(DerivationIndex::default()),
+        result => result,
     }
-    serde_json::from_value(filtered)
+}
+
+fn load_index_for_write<S: GraphStore + ?Sized>(store: &S) -> GraphStoreResult<DerivationIndex> {
+    let Some(node) = store.get_node_record(INCREMENTAL_INDEX_NODE_ID) else {
+        return Ok(DerivationIndex::default());
+    };
+    if node.properties.get(path_view::OWNER_FIELD).is_some() {
+        return Err(GraphStoreError::new(
+            "path_view_direct_write_refused",
+            "the derivation index is owned by a feed-managed path view",
+        ));
+    }
+    decode_index_properties(node.properties)
+}
+
+fn decode_index_properties(mut properties: Value) -> GraphStoreResult<DerivationIndex> {
+    if let Some(object) = properties.as_object_mut() {
+        object.remove("last_receipt");
+    }
+    serde_json::from_value(properties)
         .map_err(|error| GraphStoreError::new("invalid_derivation_index", error.to_string()))
 }
 
@@ -515,7 +544,18 @@ pub fn apply_delta<S: GraphStore + ?Sized>(
     store: &mut S,
     base_changes: &[FactDelta],
 ) -> GraphStoreResult<DerivationDelta> {
-    let mut index = load_index(store)?;
+    let mut index = load_index_for_write(store)?;
+    let (delta, strategies) = evaluate_delta(&mut index, base_changes)?;
+    let receipt = build_receipt(&delta, &strategies, index.semiring, base_changes)?;
+    save_index_with_receipt(store, &index, &receipt)?;
+    notify_subscribers(&delta);
+    Ok(delta)
+}
+
+fn evaluate_delta(
+    index: &mut DerivationIndex,
+    base_changes: &[FactDelta],
+) -> GraphStoreResult<(DerivationDelta, BTreeMap<String, PredicateStrategy>)> {
     if !index.semiring.recursion_safe_with_distinct()
         && index
             .program
@@ -541,9 +581,21 @@ pub fn apply_delta<S: GraphStore + ?Sized>(
     let mut lost_presence: BTreeSet<String> = BTreeSet::new();
     let mut gained_presence: BTreeSet<String> = BTreeSet::new();
 
+    // DRed seeds are set transitions at the transaction boundary. A fact
+    // retracted and reinserted within the batch must not seed over-deletion.
+    let mut net_changes = BTreeMap::<&str, i128>::new();
     for change in base_changes {
-        facts_touched.insert(change.fact_id.clone());
-        let predicate = fact_predicate(&change.fact_id).unwrap_or_default();
+        let net = net_changes.entry(change.fact_id.as_str()).or_default();
+        *net = net
+            .checked_add(i128::from(change.change))
+            .ok_or_else(|| multiplicity_overflow(&change.fact_id))?;
+    }
+    for (fact_id, change) in net_changes {
+        if change == 0 {
+            continue;
+        }
+        facts_touched.insert(fact_id.to_owned());
+        let predicate = fact_predicate(fact_id).unwrap_or_default();
         let recursive = index.program.is_recursive(&predicate);
         strategy_by_predicate.insert(
             predicate,
@@ -556,50 +608,48 @@ pub fn apply_delta<S: GraphStore + ?Sized>(
 
         let presence_before = index
             .facts
-            .get(&change.fact_id)
+            .get(fact_id)
             .map(SupportedFact::is_present)
             .unwrap_or(false);
 
-        let treat_as_base = change.change > 0
+        let treat_as_base = change > 0
             || index
                 .facts
-                .get(&change.fact_id)
+                .get(fact_id)
                 .map(|fact| fact.base)
                 .unwrap_or(true);
-        apply_base_or_count_change(&mut index, change, treat_as_base)?;
+        apply_base_or_count_change(index, fact_id, change, treat_as_base)?;
 
         let presence_after = index
             .facts
-            .get(&change.fact_id)
+            .get(fact_id)
             .map(SupportedFact::is_present)
             .unwrap_or(false);
 
-        if !presence_before && presence_after {
-            gained_presence.insert(change.fact_id.clone());
+        if presence_after && (!presence_before || change > 0) {
+            gained_presence.insert(fact_id.to_owned());
         } else if presence_before && !presence_after {
-            lost_presence.insert(change.fact_id.clone());
-        } else if presence_after && change.change > 0 {
-            gained_presence.insert(change.fact_id.clone());
+            lost_presence.insert(fact_id.to_owned());
         }
     }
 
     for fact_id in &gained_presence {
-        let derived = propagate_positive(&mut index, fact_id, &mut facts_touched)?;
+        let derived = propagate_positive(index, fact_id, &mut facts_touched)?;
         iterations = iterations.max(derived);
     }
 
     if !lost_presence.is_empty() {
-        let cone_hits_recursive = justification_cone_hits_recursive(&index, &lost_presence);
+        let cone_hits_recursive = justification_cone_hits_recursive(index, &lost_presence);
         if cone_hits_recursive {
             for pred in index.program.recursive_predicates.clone() {
                 strategy_by_predicate.insert(pred, PredicateStrategy::DeleteRederive);
             }
-            let (iters, over) = dred_retract(&mut index, &lost_presence, &mut facts_touched)?;
+            let (iters, over) = dred_retract(index, &lost_presence, &mut facts_touched)?;
             iterations = iterations.max(iters);
             over_deleted += over;
         } else {
             for fact_id in &lost_presence {
-                let derived = propagate_negative_counting(&mut index, fact_id, &mut facts_touched)?;
+                let derived = propagate_negative_counting(index, fact_id, &mut facts_touched)?;
                 iterations = iterations.max(derived);
             }
         }
@@ -647,10 +697,7 @@ pub fn apply_delta<S: GraphStore + ?Sized>(
         over_deleted,
     };
 
-    let receipt = build_receipt(&delta, &strategy_by_predicate, index.semiring, base_changes)?;
-    save_index_with_receipt(store, &index, &receipt)?;
-    notify_subscribers(&delta);
-    Ok(delta)
+    Ok((delta, strategy_by_predicate))
 }
 
 fn justification_cone_hits_recursive(index: &DerivationIndex, seeds: &BTreeSet<String>) -> bool {
@@ -692,22 +739,28 @@ fn justification_cone_hits_recursive(index: &DerivationIndex, seeds: &BTreeSet<S
 
 fn apply_base_or_count_change(
     index: &mut DerivationIndex,
-    change: &FactDelta,
+    fact_id: &str,
+    change: i128,
     as_base: bool,
 ) -> GraphStoreResult<()> {
     let entry = index
         .facts
-        .entry(change.fact_id.clone())
-        .or_insert_with(|| {
-            let mut fact = blank_derived(change.fact_id.clone());
-            fact.base = as_base;
-            fact
-        });
-    if as_base {
-        entry.base = true;
-    }
-    entry.multiplicity += change.change;
+        .entry(fact_id.to_owned())
+        .or_insert_with(|| blank_derived(fact_id));
+    let multiplicity = i128::from(entry.multiplicity)
+        .checked_add(change)
+        .and_then(|sum| Multiplicity::try_from(sum).ok())
+        .ok_or_else(|| multiplicity_overflow(fact_id))?;
+    entry.base |= as_base;
+    entry.multiplicity = multiplicity;
     Ok(())
+}
+
+fn multiplicity_overflow(fact_id: &str) -> GraphStoreError {
+    GraphStoreError::new(
+        "incremental_multiplicity_overflow",
+        format!("fact {fact_id} multiplicity outside the signed 64-bit range"),
+    )
 }
 
 fn propagate_positive(

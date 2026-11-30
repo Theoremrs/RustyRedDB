@@ -21,6 +21,7 @@ Every call returns a promise. A failure rejects with a `RustyRedError` whose `co
 
 - `mutate(batch)` commits one batch atomically. Deletes apply before upserts, and deleting a node deletes its edges.
 - `getNode`, `getEdge`, `queryNodes` (label, property equality, a string prefix in byte order) and `neighbors` read the graph directly.
+- `getNodeProperty(id, property)` reports `nodeMissing`, `fieldMissing`, `null` or `value`. A value carries `canonicalJson` text in the `rustyred.graph-json.v1` codec. Non-object properties return `property_container_not_object`.
 - `query(cypher, params)` runs the read-only Cypher dialect described in `docs/api-contract.md`.
 - `subscribe(read, next)` keeps one of those reads current. The worker runs every subscribed read again after each commit and calls `next` only when the result differs.
 - `inMemory()` gives a graph with no file. `remove(name)` deletes a database that is not open.

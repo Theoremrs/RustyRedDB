@@ -266,9 +266,27 @@ impl<'a, S: ChunkStore + ?Sized> ProllyReader<'a, S> {
         }
     }
 
+    pub(crate) fn bounded(store: &'a S, byte_limit: usize) -> Self {
+        let mut reader = Self::new(store);
+        reader.byte_limit = Some(byte_limit);
+        reader
+    }
+
     fn remaining_bytes(&self) -> Option<usize> {
         self.byte_limit
             .map(|limit| limit.saturating_sub(self.metrics.bytes_fetched))
+    }
+
+    pub(crate) fn fetch_chunk(&mut self, address: Hash) -> GraphStoreResult<Option<Arc<[u8]>>> {
+        let bytes = read_graph_chunk(self.store, address, self.remaining_bytes())?;
+        if let Some(bytes) = &bytes {
+            self.metrics.bytes_fetched = checked_reader_metric_add(
+                self.metrics.bytes_fetched,
+                bytes.len(),
+                "Prolly reader fetched-byte count",
+            )?;
+        }
+        Ok(bytes)
     }
 
     pub fn read(&mut self, address: Hash) -> GraphStoreResult<Arc<StoredProllyNode>> {
@@ -287,23 +305,17 @@ impl<'a, S: ChunkStore + ?Sized> ProllyReader<'a, S> {
             1,
             "Prolly reader store-fetch count",
         )?;
-        let bytes =
-            read_graph_chunk(self.store, address, self.remaining_bytes())?.ok_or_else(|| {
-                GraphStoreError::new(
-                    "graph_tree_chunk_missing",
-                    format!("Prolly tree chunk {address} is missing"),
-                )
-            })?;
+        let bytes = self.fetch_chunk(address)?.ok_or_else(|| {
+            GraphStoreError::new(
+                "graph_tree_chunk_missing",
+                format!("Prolly tree chunk {address} is missing"),
+            )
+        })?;
         let decoded = decode_canonical_tree_node(address, &bytes)?;
         if let Some(validate) = self.validate_node {
             validate(&decoded)?;
         }
         let node = Arc::new(decoded);
-        self.metrics.bytes_fetched = checked_reader_metric_add(
-            self.metrics.bytes_fetched,
-            bytes.len(),
-            "Prolly reader fetched-byte count",
-        )?;
         self.metrics.nodes_decoded = checked_reader_metric_add(
             self.metrics.nodes_decoded,
             1,
@@ -3820,7 +3832,7 @@ pub fn graph_tree_range(
     )
 }
 
-fn graph_tree_range_with_reader(
+pub(crate) fn graph_tree_range_with_reader(
     reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
     tree: &GraphProllyTree,
     start: Option<&str>,
@@ -3934,7 +3946,7 @@ pub fn graph_tree_entry(
     graph_tree_entry_with_reader(&mut ProllyReader::new(store), tree, key)
 }
 
-fn graph_tree_entry_with_reader(
+pub(crate) fn graph_tree_entry_with_reader(
     reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
     tree: &GraphProllyTree,
     key: &str,
@@ -3984,15 +3996,27 @@ pub(crate) fn graph_payload_at_with_limit(
 ) -> GraphStoreResult<Option<GraphPayloadRecord>> {
     let mut reader = ProllyReader::new(store);
     reader.byte_limit = byte_limit;
-    let logical = graph_tree_entry_with_reader(&mut reader, logical_tree, key)?;
-    let payload = graph_tree_entry_with_reader(&mut reader, payload_tree, key)?;
-    let remaining = reader.remaining_bytes();
-    drop(reader);
+    graph_payload_at_with_reader(&mut reader, logical_tree, payload_tree, graph_version, key)
+}
+
+/// Reuse a verified tree reader and charge the selected payload against its
+/// cumulative budget as well as the tree pages it navigates.
+pub(crate) fn graph_payload_at_with_reader(
+    reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
+    logical_tree: &GraphProllyTree,
+    payload_tree: &GraphProllyTree,
+    graph_version: u64,
+    key: &str,
+) -> GraphStoreResult<Option<GraphPayloadRecord>> {
+    let logical = graph_tree_entry_with_reader(reader, logical_tree, key)?;
+    let payload = graph_tree_entry_with_reader(reader, payload_tree, key)?;
     match (logical, payload) {
         (None, None) => Ok(None),
         (Some(logical), Some(payload)) => {
-            validated_graph_payload_record(store, &logical, &payload, graph_version, remaining)
-                .map(Some)
+            validated_graph_payload_record_using(&logical, &payload, graph_version, |address| {
+                reader.fetch_chunk(address)
+            })
+            .map(Some)
         }
         _ => Err(GraphStoreError::new(
             "graph_payload_index_mismatch",
@@ -4378,6 +4402,79 @@ fn collect_reachable_staged_delta(
         bytes: bytes.as_ref().to_vec(),
     });
     Ok(())
+}
+
+/// Remove an ordered prefix from a physical index. The cut rewrites the
+/// boundary spine while preserving all fully retained child descriptors.
+pub(crate) fn drop_tree_prefix(
+    store: &dyn ChunkStore,
+    tree: &GraphProllyTree,
+    first_key: &str,
+) -> GraphStoreResult<GraphProllyTree> {
+    let mut reader = ProllyReader::new(store);
+    let root = reader.read(tree.root)?;
+    validate_declared_tree_count(tree, &root)?;
+    let original = GraphTreeChild {
+        hash: tree.root,
+        first_key: root.first_key().to_owned(),
+        last_key: root.last_key().to_owned(),
+        entries_total: tree.entries_total,
+    };
+    let cut = drop_tree_prefix_at(store, &mut reader, original, first_key, 0)?;
+    let Some(cut) = cut else {
+        return build_prolly_tree_from_entries(store, Vec::new());
+    };
+    Ok(GraphProllyTree {
+        root: collapse_unary_root(store, cut.hash)?,
+        entries_total: cut.entries_total,
+    })
+}
+
+fn drop_tree_prefix_at(
+    store: &dyn ChunkStore,
+    reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
+    child: GraphTreeChild,
+    first_key: &str,
+    depth: usize,
+) -> GraphStoreResult<Option<GraphTreeChild>> {
+    if child.last_key.as_str() < first_key {
+        return Ok(None);
+    }
+    if child.first_key.as_str() >= first_key {
+        return Ok(Some(child));
+    }
+    if depth > MAX_REPOSITORY_TREE_DEPTH {
+        return Err(GraphStoreError::new(
+            "graph_repository_depth_exceeded",
+            "physical prefix cut exceeds the Prolly depth limit",
+        ));
+    }
+    let node = reader.read(child.hash)?;
+    let next = match node.as_ref() {
+        StoredProllyNode::Leaf(entries) => {
+            let start = entries.partition_point(|entry| entry.key.as_str() < first_key);
+            make_leaf_node(entries[start..].to_vec())?
+        }
+        StoredProllyNode::Parent(children) => {
+            let start = children.partition_point(|child| child.last_key.as_str() < first_key);
+            let mut retained = children[start..].to_vec();
+            if let Some(boundary) = retained.first_mut() {
+                let retained_boundary =
+                    drop_tree_prefix_at(store, reader, boundary.clone(), first_key, depth + 1)?
+                        .ok_or_else(|| {
+                            GraphStoreError::new(
+                            "graph_tree_child_descriptor_mismatch",
+                            "index child declared the cut boundary but contained no retained key",
+                        )
+                        })?;
+                *boundary = retained_boundary;
+            }
+            // Persisted node bytes carry child descriptors, not level.
+            make_parent_node(1, retained)?
+        }
+    };
+    persist_tree_nodes_untracked(store, std::slice::from_ref(&next))?;
+    child_descriptor(&next).map(Some)
 }
 
 /// Apply upserts by fetching only their leaf windows and root spines. Every
@@ -5840,6 +5937,17 @@ fn validated_graph_payload_record(
     graph_version: u64,
     byte_limit: Option<usize>,
 ) -> GraphStoreResult<GraphPayloadRecord> {
+    validated_graph_payload_record_using(logical, payload, graph_version, |address| {
+        read_graph_chunk(store, address, byte_limit)
+    })
+}
+
+fn validated_graph_payload_record_using(
+    logical: &GraphTreeEntry,
+    payload: &GraphTreeEntry,
+    graph_version: u64,
+    fetch: impl FnOnce(Hash) -> GraphStoreResult<Option<Arc<[u8]>>>,
+) -> GraphStoreResult<GraphPayloadRecord> {
     if logical.key != payload.key
         || logical.kind != payload.kind
         || logical.tombstone != payload.tombstone
@@ -5857,7 +5965,7 @@ fn validated_graph_payload_record(
             ),
         ));
     }
-    let bytes = read_graph_chunk(store, payload.object_hash, byte_limit)?.ok_or_else(|| {
+    let bytes = fetch(payload.object_hash)?.ok_or_else(|| {
         GraphStoreError::new(
             "graph_payload_missing",
             format!(
@@ -6423,10 +6531,36 @@ pub(crate) fn collect_tree_entries(
     store: &dyn ChunkStore,
     tree: &GraphProllyTree,
 ) -> GraphStoreResult<Vec<GraphTreeEntry>> {
+    collect_tree_entries_with_reader(&mut ProllyReader::new(store), tree)
+}
+
+pub(crate) fn collect_tree_entries_bounded(
+    store: &dyn ChunkStore,
+    tree: &GraphProllyTree,
+    byte_limit: usize,
+    validate_node: fn(&StoredProllyNode) -> GraphStoreResult<()>,
+) -> GraphStoreResult<(Vec<GraphTreeEntry>, usize)> {
     let mut reader = ProllyReader::new(store);
+    reader.byte_limit = Some(byte_limit);
+    reader.validate_node = Some(validate_node);
+    let entries = collect_tree_entries_with_reader(&mut reader, tree)?;
+    Ok((entries, reader.metrics().bytes_fetched))
+}
+
+fn collect_tree_entries_with_reader(
+    reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
+    tree: &GraphProllyTree,
+) -> GraphStoreResult<Vec<GraphTreeEntry>> {
     let mut entries = Vec::with_capacity(tree.entries_total);
     let mut visited = HashSet::new();
-    collect_tree_entries_at_depth(&mut reader, tree.root, 0, &mut visited, &mut entries)?;
+    collect_tree_entries_at_depth(
+        reader,
+        tree.root,
+        0,
+        &mut visited,
+        &mut entries,
+        tree.entries_total,
+    )?;
     if entries.len() != tree.entries_total {
         return Err(GraphStoreError::new(
             "graph_tree_entry_count_mismatch",
@@ -6447,11 +6581,18 @@ fn collect_tree_entries_at_depth(
     depth: usize,
     visited: &mut HashSet<Hash>,
     out: &mut Vec<GraphTreeEntry>,
+    max_entries: usize,
 ) -> GraphStoreResult<(String, String, usize)> {
     guard_repository_tree_visit(&address, depth, visited)?;
     let node = reader.read(address)?;
     match node.as_ref() {
         StoredProllyNode::Leaf(entries) => {
+            if entries.len() > max_entries - out.len() {
+                return Err(GraphStoreError::new(
+                    "graph_tree_entry_count_mismatch",
+                    "traversal encountered more entries than the tree descriptor declares",
+                ));
+            }
             out.extend(entries.iter().cloned());
             Ok((
                 node.first_key().to_string(),
@@ -6462,8 +6603,14 @@ fn collect_tree_entries_at_depth(
         StoredProllyNode::Parent(children) => {
             let mut total = 0usize;
             for child in children {
-                let (first_key, last_key, entries_total) =
-                    collect_tree_entries_at_depth(reader, child.hash, depth + 1, visited, out)?;
+                let (first_key, last_key, entries_total) = collect_tree_entries_at_depth(
+                    reader,
+                    child.hash,
+                    depth + 1,
+                    visited,
+                    out,
+                    max_entries,
+                )?;
                 if first_key != child.first_key
                     || last_key != child.last_key
                     || entries_total != child.entries_total

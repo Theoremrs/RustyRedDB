@@ -9,20 +9,29 @@
 //! Opening a database does not create a project, choose an embedding model,
 //! or contact the network. Vector values are whatever the caller stores.
 
+mod changefeed;
 mod command;
 mod database;
 mod error;
 mod options;
+mod path_view;
+mod property;
 mod query;
 mod value;
 
+pub use changefeed::{
+    ChangeCursor, ChangeFeedPage, ChangeRetention, ChangeSnapshot, CommittedChange,
+    GraphRecordChange, MAX_CHANGE_FEED_TRANSACTIONS,
+};
 pub use command::{
-    CommandDurability, CommandError, CommandOutcome, CommandReceipt, CommandTransition,
-    EmbeddedCommand, OperationId,
+    CommandCandidate, CommandDurability, CommandError, CommandOutcome, CommandReceipt,
+    CommandTransition, EmbeddedCommand, OperationId, PreparedCommand,
 };
 pub use database::{Database, Inspection, MigrationReport};
 pub use error::{Error, ErrorBody, ErrorKind};
 pub use options::OpenOptions;
+pub use path_view::{PathViewCheckpoint, MAX_PATH_VIEW_ID_BYTES, MAX_PATH_VIEW_VERTICES};
+pub use property::{PropertyRead, PROPERTY_JSON_CODEC_V1};
 pub use query::QueryResult;
 pub use value::{DatabaseBasis, DatabaseValue};
 

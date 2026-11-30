@@ -83,6 +83,7 @@ pub mod memory_document;
 pub mod merge_registry;
 pub mod motif;
 pub mod mutation_log;
+mod mutation_log_pages;
 pub mod narrative;
 pub mod node_state;
 pub mod object_store;

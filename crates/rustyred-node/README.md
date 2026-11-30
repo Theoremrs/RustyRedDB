@@ -18,6 +18,7 @@ Calls are synchronous and run on the calling thread. A failure throws an `Error`
 
 - `mutate(batch)` commits one batch atomically. Deletes apply before upserts, and deleting a node deletes its edges.
 - `getNode`, `getEdge`, `queryNodes` (label, property equality, a string prefix in byte order) and `neighbors` read the graph directly.
+- `getNodeProperty(id, property)` reports `nodeMissing`, `fieldMissing`, `null` or `value`. A value carries `canonicalJson` text in the `rustyred.graph-json.v1` codec. Non-object properties return `property_container_not_object`.
 - `query(cypher, params)` runs the read-only Cypher dialect described in `docs/api-contract.md`.
 - `designateFulltext` and `fulltextSearch` keep a BM25 index in the file.
 - `compact()` rewrites the file without chunks nothing reaches.

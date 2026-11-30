@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use rustyred::{
     CommandError, CommandOutcome, CommandReceipt, Database, DatabaseBasis, DatabaseValue,
-    EmbeddedCommand, NodeRecord, OperationId,
+    NodeRecord, OperationId, PreparedCommand,
 };
 use serde_json::{json, Value};
 
@@ -57,15 +57,9 @@ fn run(path: &Path) -> Result<Value, Box<dyn Error>> {
         ..reserve_three
     };
 
-    let (original, after_first) =
+    let (original, after_first, competing) =
         commit_first_reservation(&mut db, &before, &first, &competing, &reserve_three)?;
-    check_competing_reservations(
-        &mut db,
-        before.basis(),
-        after_first.basis(),
-        &competing,
-        &reserve_three,
-    )?;
+    check_competing_reservations(&mut db, after_first.basis(), competing, &reserve_three)?;
     let later = committed(db.commit_command(&other_scope, after_first.basis(), &reserve_one)?);
     assert!(later.revision > original.revision);
 
@@ -92,51 +86,49 @@ fn commit_first_reservation(
     first: &OperationId,
     competing: &OperationId,
     command: &ReservePart<'_>,
-) -> Result<(CommandReceipt, DatabaseValue), Box<dyn Error>> {
-    let preview = command.evaluate(before, first)?;
-    let repeated = command.evaluate(before, first)?;
-    assert_eq!(repeated.upserts, preview.upserts);
-    assert_eq!(repeated.result, preview.result);
+) -> Result<(CommandReceipt, DatabaseValue, PreparedCommand), Box<dyn Error>> {
+    let preview = db.preview_command(first, before.basis(), command)?;
+    let competing = db.preview_command(competing, before.basis(), command)?;
+    let repeated = db.preview_command(first, before.basis(), command)?;
+    assert!(repeated.upserts().eq(preview.upserts()));
+    assert_eq!(repeated.result(), preview.result());
     assert_eq!(db.value()?.basis(), before.basis());
     assert!(db.lookup_operation(first)?.is_none());
-    let competing_preview = command.evaluate(before, competing)?;
-    let competing_stock = competing_preview
-        .upserts
-        .iter()
-        .find(|node| node.id == PART_ID)
-        .expect("competing inventory proposal");
-    assert_eq!(competing_stock.properties["available_quantity"], 2);
 
-    let original = committed(db.commit_command(first, before.basis(), command)?);
-    assert_eq!(original.result, preview.result);
+    let expected_digest = preview.request_digest();
+    let expected_result = preview.result().to_vec();
+    let expected_upserts: Vec<_> = preview.upserts().cloned().collect();
+    let original = committed(db.commit_prepared_command(preview)?);
+    assert_eq!(original.request_digest, expected_digest);
+    assert_eq!(original.result, expected_result);
     let after_first = db.value()?;
     assert_eq!(after_first.basis().revision(), original.revision);
     assert_eq!(after_first.basis().commit(), Some(original.commit));
-    for node in preview.upserts {
+    for node in expected_upserts {
         let accepted = after_first
             .get_node(&node.id)?
             .expect("proposed node committed");
         assert_eq!(accepted.labels, node.labels);
         assert_eq!(accepted.properties, node.properties);
     }
-    Ok((original, after_first))
+    Ok((original, after_first, competing))
 }
 
 fn check_competing_reservations(
     db: &mut Database,
-    before: &DatabaseBasis,
     after_first: &DatabaseBasis,
-    competing: &OperationId,
+    competing: PreparedCommand,
     command: &ReservePart<'_>,
 ) -> Result<(), rustyred::Error> {
+    let operation = competing.operation().clone();
     assert!(matches!(
-        db.commit_command(competing, before, command),
+        db.commit_prepared_command(competing),
         Err(CommandError::Conflict(error)) if error.code == "command_basis_conflict"
     ));
-    assert!(db.lookup_operation(competing)?.is_none());
+    assert!(db.lookup_operation(&operation)?.is_none());
     let fresh_competitor = OperationId::new("workshop", "order-3")?;
     assert!(matches!(
-        db.commit_command(&fresh_competitor, after_first, command),
+        db.preview_command(&fresh_competitor, after_first, command),
         Err(CommandError::Rejected(error)) if error.code == "insufficient_part_stock"
     ));
     assert!(db.lookup_operation(&fresh_competitor)?.is_none());
@@ -229,6 +221,7 @@ fn accepted_reservation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustyred::EmbeddedCommand;
 
     #[test]
     fn reopens_and_recovers_the_original_reservation_after_head_advances() {
@@ -242,6 +235,76 @@ mod tests {
             "reservation:sha256:6fec4948eddcee17e674b98ae79718b510c1bf29d742643801ee3761d481955d"
         );
         assert_eq!(output["current_available_quantity"], 1);
+    }
+
+    #[test]
+    fn two_previews_for_the_last_stock_can_only_commit_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut db = fresh_catalog(&directory.path().join("parts.rr")).unwrap();
+        let basis = db.value().unwrap().basis().clone();
+        let first = OperationId::new("workshop", "last-stock-order-1").unwrap();
+        let second = OperationId::new("workshop", "last-stock-order-2").unwrap();
+        let reserve_all = ReservePart {
+            part_id: PART_ID,
+            quantity: NonZeroU64::new(5).unwrap(),
+        };
+        let one = db.preview_command(&first, &basis, &reserve_all).unwrap();
+        let two = db.preview_command(&second, &basis, &reserve_all).unwrap();
+
+        db.commit_prepared_command(one).unwrap();
+        assert!(matches!(
+            db.commit_prepared_command(two),
+            Err(CommandError::Conflict(error)) if error.code == "command_basis_conflict"
+        ));
+        assert!(db.lookup_operation(&second).unwrap().is_none());
+        let value = db.value().unwrap();
+        assert_eq!(
+            value.get_node(PART_ID).unwrap().unwrap().properties["available_quantity"],
+            0
+        );
+        assert!(matches!(
+            db.preview_command(&second, value.basis(), &reserve_all),
+            Err(CommandError::Rejected(error)) if error.code == "insufficient_part_stock"
+        ));
+    }
+
+    #[test]
+    fn candidate_constraint_refuses_an_extra_reservation_or_intent_added_by_preparation() {
+        use rustyred::engine::graph_store::GraphBatchPreparer;
+        use rustyred::GraphMutation;
+
+        for label in ["Reservation", "FulfillmentIntent"] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut db = fresh_catalog(&directory.path().join("parts.rr")).unwrap();
+            let basis = db.value().unwrap().basis().clone();
+            let id = OperationId::new("workshop", "order-1").unwrap();
+            let command = ReservePart {
+                part_id: PART_ID,
+                quantity: NonZeroU64::new(3).unwrap(),
+            };
+            let proposal = command.evaluate(&db.value().unwrap(), &id).unwrap();
+            let original = proposal
+                .upserts
+                .into_iter()
+                .find(|node| node.labels == [label])
+                .unwrap();
+            let extra = NodeRecord::new("extra", [label], original.properties);
+            db.engine_mut()
+                .unwrap()
+                .attach_batch_preparer(GraphBatchPreparer::new(move |_, original| {
+                    let mut augmented = original.clone();
+                    augmented
+                        .mutations
+                        .push(GraphMutation::NodeUpsert(extra.clone()));
+                    Ok(augmented)
+                }));
+            assert!(matches!(
+                db.preview_command(&id, &basis, &command),
+                Err(CommandError::Rejected(error)) if error.code == "part_reservation_constraint"
+            ));
+            assert!(db.lookup_operation(&id).unwrap().is_none());
+            assert_eq!(db.value().unwrap().basis(), &basis);
+        }
     }
 
     #[test]
