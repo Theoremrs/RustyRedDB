@@ -413,7 +413,10 @@ mod glue {
     use std::sync::Arc;
 
     use rustyred::engine::browser_projection::ProjectionChunkStore;
+    use rustyred::engine::rr_file::{PortableGraphSnapshot, PortableSnapshotLimits, RustyRed};
     use rustyred::engine::UnifiedChunkStore;
+    use serde_json::json;
+    use theorem_oplog::OpfsLogFile;
     use wasm_bindgen::prelude::*;
 
     use super::{Failure, OpenOptions, Session};
@@ -422,6 +425,88 @@ mod glue {
         let error = js_sys::Error::new(&failure.message);
         let _ = js_sys::Reflect::set(&error, &"code".into(), &failure.code.into());
         error.into()
+    }
+
+    /// Point reads from a retained canonical `.RR` in a dedicated worker.
+    #[wasm_bindgen]
+    pub struct CanonicalSnapshot {
+        snapshot: PortableGraphSnapshot,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct SnapshotRequestLimits {
+        source_bytes: u32,
+        frames: u32,
+        mount_decode_bytes: u32,
+        state_bytes: u32,
+        point_bytes: u32,
+    }
+
+    #[wasm_bindgen]
+    impl CanonicalSnapshot {
+        /// Acquire the existing file selected by the caller for this read.
+        #[wasm_bindgen(js_name = openExisting)]
+        pub async fn open_existing(
+            directory: String,
+            filename: String,
+            limits: String,
+        ) -> Result<CanonicalSnapshot, JsValue> {
+            let component = |name: &str| !name.is_empty() && name != "." && name != "..";
+            if (!directory.is_empty() && !directory.split('/').all(component))
+                || !component(&filename)
+                || filename.contains('/')
+            {
+                return Err(thrown(Failure::new(
+                    "invalid_arguments",
+                    "expected an OPFS directory and a selected filename",
+                )));
+            }
+            let limits: SnapshotRequestLimits = serde_json::from_str(&limits)
+                .map_err(|error| thrown(Failure::new("invalid_arguments", error.to_string())))?;
+            let file = OpfsLogFile::open_existing_named_in_worker(&directory, &filename)
+                .await
+                .map_err(|error| thrown(Failure::new("rr_open_io", error.to_string())))?;
+            let snapshot = RustyRed::open_portable_graph_snapshot(
+                Box::new(file),
+                PortableSnapshotLimits {
+                    source_bytes: u64::from(limits.source_bytes),
+                    frames: limits.frames as usize,
+                    mount_decode_bytes: limits.mount_decode_bytes as usize,
+                    state_bytes: limits.state_bytes as usize,
+                    point_bytes: limits.point_bytes as usize,
+                },
+            )
+            .map_err(|error| thrown(error.into()))?;
+            Ok(Self { snapshot })
+        }
+
+        /// Database identity and physical and logical basis as JSON text.
+        pub fn basis(&self) -> String {
+            let committed = self.snapshot.committed.as_ref();
+            let graph = self.snapshot.graph.as_ref();
+            json!({
+                "database": self.snapshot.database.as_str(),
+                "physicalCommit": committed.map(|head| head.commit.to_prefixed()),
+                "catalogRoot": committed.map(|head| head.root.to_prefixed()),
+                "transaction": graph.map(|head| head.transaction().to_string()),
+                "logicalRoot": graph.map(|head| head.logical_root().to_prefixed()),
+                "payloadRoot": graph.map(|head| head.payload_root().to_prefixed()),
+                "mountDecodedBytes": self.snapshot.mount_decoded_bytes,
+            })
+            .to_string()
+        }
+
+        /// Return one node, or JSON null if absent, within the point budget.
+        #[wasm_bindgen(js_name = getNode)]
+        pub fn get_node(&self, id: &str) -> Result<String, JsValue> {
+            let node = match &self.snapshot.graph {
+                Some(head) => head.get_node(id).map_err(|error| thrown(error.into()))?,
+                None => None,
+            };
+            serde_json::to_string(&node.map(super::Node::from))
+                .map_err(|error| thrown(Failure::new("serialization", error.to_string())))
+        }
     }
 
     /// A database held by the worker that opened it.
