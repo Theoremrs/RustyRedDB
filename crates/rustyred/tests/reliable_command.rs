@@ -194,6 +194,119 @@ fn cleanup_failure_is_accepted_and_replay_returns_original_receipt() {
     assert_eq!(db.value().unwrap().basis().revision(), receipt.revision);
 }
 
+#[cfg(feature = "test-fault-injection")]
+#[test]
+fn accepted_command_with_stale_mirror_requires_reopen_for_values_and_writes() {
+    use rustyred::{GraphMutation, GraphMutationBatch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mirror-maintenance.rr");
+    let mut db = Database::create(&path).unwrap();
+    let initial = db.value().unwrap().basis().clone();
+    let first = OperationId::new("producer", "baseline").unwrap();
+    db.commit_command(&first, &initial, &SetValue(4)).unwrap();
+    let prior_value = db.value().unwrap();
+    let basis = prior_value.basis().clone();
+    let prior_cursor = db.engine().sync_cursor();
+    let id = OperationId::new("producer", "accepted").unwrap();
+    let later = OperationId::new("producer", "blocked").unwrap();
+    let blocked = GraphMutationBatch::new([GraphMutation::NodeUpsert(NodeRecord::new(
+        "blocked",
+        ["Counter"],
+        json!({"n": 9}),
+    ))]);
+    let prepared = db.engine().prepare_batch(blocked.clone()).unwrap();
+
+    db.engine_mut()
+        .unwrap()
+        .inject_operation_mirror_failure_for_test();
+    let CommandOutcome::CommittedWithMaintenanceFailure { receipt, cause } =
+        db.commit_command(&id, &basis, &SetValue(8)).unwrap()
+    else {
+        panic!("the synced command must remain accepted when mirror updates fail");
+    };
+    assert_eq!(cause.code, "redcore_injected_operation_mirror_failure");
+    assert_eq!(receipt.revision, basis.revision() + 1);
+    assert_eq!(receipt.result, 8u64.to_be_bytes());
+    let accepted_root = db.journal_for_test().committed_root().unwrap();
+    assert_eq!(
+        db.value().unwrap_err().code,
+        "redcore_operation_reopen_required"
+    );
+    assert_eq!(
+        db.engine().pin_graph_history().unwrap_err().code,
+        "redcore_operation_reopen_required"
+    );
+    assert_eq!(
+        db.engine().changes_since(&prior_cursor).unwrap_err().code,
+        "redcore_operation_reopen_required"
+    );
+    assert_eq!(
+        db.mutate(blocked).unwrap_err().code,
+        "redcore_operation_reopen_required"
+    );
+    assert_eq!(
+        db.engine_mut()
+            .unwrap()
+            .commit_prepared_batch(prepared)
+            .unwrap_err()
+            .code,
+        "redcore_operation_reopen_required",
+    );
+    assert_eq!(
+        db.designate_vector("Counter", "embedding", 2)
+            .unwrap_err()
+            .code,
+        "redcore_operation_reopen_required"
+    );
+    assert_eq!(
+        db.put_file_node("blocked-file", "blocked.txt", b"unpublished payload")
+            .unwrap_err()
+            .code,
+        "redcore_operation_reopen_required"
+    );
+    assert!(matches!(
+        db.commit_command(&later, &basis, &SetValue(9)),
+        Err(CommandError::Rejected(error)) if error.code == "redcore_operation_reopen_required"
+    ));
+    assert!(db.lookup_operation(&later).unwrap().is_none());
+    assert_eq!(db.lookup_operation(&id).unwrap().unwrap(), receipt);
+    assert_eq!(
+        db.commit_command(&id, &basis, &SetValue(8))
+            .unwrap()
+            .receipt(),
+        &receipt
+    );
+    assert_eq!(
+        db.journal_for_test().committed_root().unwrap(),
+        accepted_root
+    );
+    assert_eq!(
+        prior_value.get_node("counter").unwrap().unwrap().properties["n"],
+        4
+    );
+
+    drop(prior_value);
+    drop(db);
+    let mut db = Database::open(&path).unwrap();
+    assert_eq!(
+        db.commit_command(&id, &basis, &SetValue(8))
+            .unwrap()
+            .receipt(),
+        &receipt
+    );
+    let recovered = db.value().unwrap();
+    assert_eq!(recovered.basis().revision(), receipt.revision);
+    assert_eq!(recovered.basis().commit(), Some(receipt.commit));
+    assert_eq!(
+        recovered.get_node("counter").unwrap().unwrap().properties["n"],
+        8
+    );
+    assert!(recovered.get_node("blocked").unwrap().is_none());
+    assert!(recovered.get_node("blocked-file").unwrap().is_none());
+    assert!(db.lookup_operation(&later).unwrap().is_none());
+}
+
 #[test]
 fn process_exit_before_reply_is_recoverable_by_operation_id() {
     const CHILD_PATH: &str = "RUSTYRED_TEST_LOST_REPLY_PATH";

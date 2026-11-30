@@ -1309,6 +1309,8 @@ pub struct RedCoreGraphStore {
     journal_precommit_compaction_reachable: Option<Vec<Hash>>,
     #[cfg(test)]
     journal_precommit_compaction_report: Option<crate::chunk_store::CompactionReport>,
+    #[cfg(feature = "test-fault-injection")]
+    inject_operation_mirror_failure: bool,
 }
 
 #[derive(Debug)]
@@ -1613,6 +1615,8 @@ impl RedCoreGraphStore {
             journal_precommit_compaction_reachable: None,
             #[cfg(test)]
             journal_precommit_compaction_report: None,
+            #[cfg(feature = "test-fault-injection")]
+            inject_operation_mirror_failure: false,
         }
     }
 
@@ -1745,6 +1749,14 @@ impl RedCoreGraphStore {
             fail_rollback,
         );
         Ok(())
+    }
+
+    /// Fail the next incremental command during resident mirror application,
+    /// after its native catalog barrier succeeds.
+    #[cfg(feature = "test-fault-injection")]
+    #[doc(hidden)]
+    pub fn inject_operation_mirror_failure_for_test(&mut self) {
+        self.inject_operation_mirror_failure = true;
     }
 
     pub fn put_cold_document_bytes(&self, body: &[u8]) -> GraphStoreResult<Option<String>> {
@@ -3595,6 +3607,15 @@ impl RedCoreGraphStore {
         {
             match mutation {
                 RedCoreMutation::NodeUpsert(node) => {
+                    #[cfg(feature = "test-fault-injection")]
+                    if operation.is_some()
+                        && std::mem::take(&mut self.inject_operation_mirror_failure)
+                    {
+                        return Err(GraphStoreError::new(
+                            "redcore_injected_operation_mirror_failure",
+                            "injected incremental operation mirror failure after catalog publication",
+                        ));
+                    }
                     self.store.apply_recovered_node_with_prepared(
                         node.clone(),
                         prepared.get_or_insert_with(BTreeMap::new),
@@ -5997,6 +6018,8 @@ impl RedCoreGraphStore {
             journal_precommit_compaction_reachable: None,
             #[cfg(test)]
             journal_precommit_compaction_report: None,
+            #[cfg(feature = "test-fault-injection")]
+            inject_operation_mirror_failure: false,
         }
     }
 
