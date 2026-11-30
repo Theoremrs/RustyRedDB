@@ -6,7 +6,9 @@
 // by running its read again after each commit that succeeds.
 import init, { Database } from '../pkg/rustyred_wasm.js'
 
-const READS = new Set(['inspect', 'getNode', 'getEdge', 'queryNodes', 'neighbors', 'query'])
+const READS = new Set([
+  'inspect', 'getNode', 'getNodeProperty', 'getEdge', 'queryNodes', 'neighbors', 'query',
+])
 const WRITES = new Set(['mutate'])
 
 let database = null

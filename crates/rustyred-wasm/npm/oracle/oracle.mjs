@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { dirname, extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import { chromium } from 'playwright'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -49,6 +50,37 @@ const load = async () => {
 try {
   await load()
   await page.evaluate(() => window.rr.remove('oracle'))
+
+  const fixture = JSON.parse(await readFile(new URL(
+    '../../../rustyred/tests/fixtures/property-json-v1.json', import.meta.url,
+  ), 'utf8'))
+  const properties = await page.evaluate(async ({ properties, lookups }) => {
+    const db = await window.rr.open('property-json-v1')
+    await db.mutate({ upsertNodes: [
+      { id: 'fixture', labels: ['Item'], properties },
+      { id: 'invalid', labels: ['Item'], properties: ['field'] },
+    ] })
+    await db.close()
+    const reopened = await window.rr.open('property-json-v1')
+    const results = await Promise.all(
+      lookups.map(({ node, property }) => reopened.getNodeProperty(node, property)),
+    )
+    let invalid
+    try {
+      await reopened.getNodeProperty('invalid', 'field')
+    } catch (error) {
+      invalid = error.code
+    }
+    await reopened.close()
+    await window.rr.remove('property-json-v1')
+    return { results, invalid }
+  }, fixture)
+  check(
+    'reads the shared property codec golden after reopening OPFS',
+    isDeepStrictEqual(properties.results, fixture.lookups.map(({ expected }) => expected)),
+    properties.results,
+  )
+  check('a non-object property container returns an error', properties.invalid === 'property_container_not_object')
 
   const first = await page.evaluate(async () => {
     const started = performance.now()
