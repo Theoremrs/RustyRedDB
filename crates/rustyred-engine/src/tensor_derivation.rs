@@ -20,6 +20,13 @@ use crate::{
     VALUE_LABEL, VIA_EDGE,
 };
 
+mod reference;
+pub use reference::{
+    evaluate_tensor_dot_reference, NamedTensorAxes, TensorCellType, TensorDotResult,
+    TensorDotScore, TensorEmbeddingSpace, TensorIndexedAxis, TensorManifestV1, TensorMappedAxis,
+    TensorMetric, TensorNormalization, TensorReferenceLimits,
+};
+
 pub const TENSOR_BLOCK_VALUE_LABEL: &str = "TensorBlock";
 pub const TENSOR_BLOCK_POINTER_LABEL: &str = "TensorBlockGeneration";
 pub const TENSOR_BLOCK_POINTER_EDGE: &str = "POINTS_TO";
@@ -147,6 +154,20 @@ pub trait TensorBlockPayloadStore: Send + Sync {
         bytes: &[u8],
     ) -> GraphStoreResult<()>;
     fn get_tensor_block_bytes(&self, content_id: &str) -> GraphStoreResult<Option<Vec<u8>>>;
+
+    /// Fetch original bytes only if they fit `max_bytes`. Implementations
+    /// enforce the ceiling before materializing the object. Existing stores
+    /// without this capability refuse reference evaluation.
+    fn get_tensor_block_bytes_bounded(
+        &self,
+        _content_id: &str,
+        _max_bytes: usize,
+    ) -> GraphStoreResult<Option<Arc<[u8]>>> {
+        Err(GraphStoreError::new(
+            "tensor_payload_bounded_read_unsupported",
+            "TensorBlock payload store does not support bounded reads",
+        ))
+    }
 
     /// Bind one anonymous writer receipt to an exact logical publication.
     fn bind_tensor_block_pending(
@@ -304,7 +325,7 @@ impl<Store: TensorBlockPayloadStore + ?Sized> Drop for TensorPayloadPinGuard<'_,
 /// uses `DiskObjectStore`, which is the durable implementation below.
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryTensorBlockPayloadStore {
-    objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    objects: Arc<Mutex<HashMap<String, Arc<[u8]>>>>,
 }
 
 impl InMemoryTensorBlockPayloadStore {
@@ -354,7 +375,7 @@ impl TensorBlockPayloadStore for InMemoryTensorBlockPayloadStore {
                 GraphStoreError::new("tensor_payload_store_poisoned", "payload store poisoned")
             })?
             .entry(expected_content_id.to_string())
-            .or_insert_with(|| bytes.to_vec());
+            .or_insert_with(|| Arc::from(bytes));
         Ok(())
     }
 
@@ -366,7 +387,27 @@ impl TensorBlockPayloadStore for InMemoryTensorBlockPayloadStore {
                 GraphStoreError::new("tensor_payload_store_poisoned", "payload store poisoned")
             })?
             .get(content_id)
-            .cloned())
+            .map(|bytes| bytes.to_vec()))
+    }
+
+    fn get_tensor_block_bytes_bounded(
+        &self,
+        content_id: &str,
+        max_bytes: usize,
+    ) -> GraphStoreResult<Option<Arc<[u8]>>> {
+        let objects = self.objects.lock().map_err(|_| {
+            GraphStoreError::new("tensor_payload_store_poisoned", "payload store poisoned")
+        })?;
+        let Some(bytes) = objects.get(content_id) else {
+            return Ok(None);
+        };
+        if bytes.len() > max_bytes {
+            return Err(GraphStoreError::new(
+                "tensor_payload_read_limit",
+                format!("TensorBlock at {content_id} exceeds {max_bytes} bytes"),
+            ));
+        }
+        Ok(Some(Arc::clone(bytes)))
     }
 }
 
@@ -410,6 +451,15 @@ impl TensorBlockPayloadStore for crate::DiskObjectStore {
 
     fn get_tensor_block_bytes(&self, content_id: &str) -> GraphStoreResult<Option<Vec<u8>>> {
         self.get_unpublished_bytes(content_id)
+    }
+
+    fn get_tensor_block_bytes_bounded(
+        &self,
+        content_id: &str,
+        max_bytes: usize,
+    ) -> GraphStoreResult<Option<Arc<[u8]>>> {
+        self.chunk_store()
+            .get_bounded(crate::Hash::parse_prefixed(content_id)?, max_bytes)
     }
 
     fn bind_tensor_block_pending(
@@ -912,6 +962,7 @@ fn validate_publication_input(input: &TensorBlockPublicationInput) -> GraphStore
     }
     ensure_content_address(&input.manifest_content_id, &input.manifest_bytes)?;
     ensure_content_address(&input.payload_content_id, &input.payload_bytes)?;
+    reference::validate_named_publication(input)?;
     if input.lineage_inputs.is_empty() {
         return Err(GraphStoreError::new(
             "empty_tensor_lineage",
