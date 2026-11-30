@@ -4,6 +4,7 @@
 //! record is the durability barrier: it is appended only after its catalog and
 //! named roots have been verified, then the journal is synced exactly once.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -1014,7 +1015,7 @@ impl ChunkStore for JournalChunkStore {
         {
             state.chunk_requests = state.chunk_requests.saturating_add(1);
         }
-        load_verified_chunk_with_limit(&mut state, addr, Some(max_bytes))
+        Ok(load_verified_chunk_with_limit(&mut state, addr, Some(max_bytes))?.map(Arc::from))
     }
 
     fn get(&self, addr: Hash) -> GraphStoreResult<Option<Arc<[u8]>>> {
@@ -1024,7 +1025,7 @@ impl ChunkStore for JournalChunkStore {
         {
             state.chunk_requests = state.chunk_requests.saturating_add(1);
         }
-        load_verified_chunk(&mut state, addr)
+        Ok(load_verified_chunk(&mut state, addr)?.map(Arc::from))
     }
 
     fn has(&self, addr: Hash) -> GraphStoreResult<bool> {
@@ -1212,6 +1213,7 @@ impl ChunkStore for JournalChunkStore {
             state.chunk_requests = state.chunk_requests.saturating_add(1);
         }
         load_verified_chunk_with_limit(&mut state, address, Some(max_bytes))?
+            .map(Arc::from)
             .ok_or_else(|| retained_chunk_missing(address))
     }
 
@@ -1999,7 +2001,7 @@ impl JournalScan {
                 if let Some(existing) = self.index.get(&frame.address).copied() {
                     let existing_bytes =
                         load_chunk_at_with_bounds(file, existing.offset, None, file_end, decode)?;
-                    if existing_bytes.as_ref() != frame.payload.as_slice() {
+                    if existing_bytes != frame.payload {
                         return Err(corrupt(format!(
                             "duplicate chunk address {} has different payload bytes",
                             frame.address
@@ -2229,7 +2231,7 @@ fn probe_tail_chain(
 fn load_verified_chunk(
     state: &mut JournalState,
     address: Hash,
-) -> GraphStoreResult<Option<Arc<[u8]>>> {
+) -> GraphStoreResult<Option<Vec<u8>>> {
     load_verified_chunk_with_limit(state, address, None)
 }
 
@@ -2237,7 +2239,7 @@ fn load_verified_chunk_with_limit(
     state: &mut JournalState,
     address: Hash,
     byte_limit: Option<usize>,
-) -> GraphStoreResult<Option<Arc<[u8]>>> {
+) -> GraphStoreResult<Option<Vec<u8>>> {
     let Some(location) = state.index.get(&address).copied() else {
         return Ok(None);
     };
@@ -2246,16 +2248,16 @@ fn load_verified_chunk_with_limit(
     Ok(Some(bytes))
 }
 
-fn load_verified_chunk_with_staged(
+fn load_verified_chunk_with_staged<'a>(
     state: &mut JournalState,
-    staged: &HashMap<Hash, Arc<[u8]>>,
+    staged: &'a HashMap<Hash, Arc<[u8]>>,
     address: Hash,
-) -> GraphStoreResult<Option<Arc<[u8]>>> {
+) -> GraphStoreResult<Option<Cow<'a, [u8]>>> {
     if let Some(bytes) = staged.get(&address) {
         ensure_address(address, bytes)?;
-        return Ok(Some(Arc::clone(bytes)));
+        return Ok(Some(Cow::Borrowed(bytes)));
     }
-    load_verified_chunk(state, address)
+    Ok(load_verified_chunk(state, address)?.map(Cow::Owned))
 }
 
 /// Existence probe for a chunk that is either staged in this commit or already
@@ -2285,7 +2287,7 @@ fn load_chunk_at_bounded(
     file: &mut File,
     offset: u64,
     max_bytes: Option<usize>,
-) -> GraphStoreResult<Arc<[u8]>> {
+) -> GraphStoreResult<Vec<u8>> {
     load_chunk_at_with_bounds(file, offset, max_bytes, None, None)
 }
 
@@ -2295,7 +2297,7 @@ fn load_chunk_at_with_bounds(
     max_bytes: Option<usize>,
     file_end: Option<u64>,
     decode: Option<&mut MountDecodeBudget>,
-) -> GraphStoreResult<Arc<[u8]>> {
+) -> GraphStoreResult<Vec<u8>> {
     let available = file_end.map(|end| end.saturating_sub(offset));
     file.seek(SeekFrom::Start(offset))
         .map_err(|error| journal_io("seek chunk", error))?;
@@ -2315,7 +2317,7 @@ fn load_chunk_at_with_bounds(
             "index offset {offset} points to a root record"
         )));
     }
-    Ok(Arc::from(frame.payload))
+    Ok(frame.payload)
 }
 
 fn validate_catalog_in_state(

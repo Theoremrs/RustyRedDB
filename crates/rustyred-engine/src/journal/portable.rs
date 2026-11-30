@@ -89,7 +89,7 @@ impl PortableJournal {
             mount_decode.as_mut(),
         )?;
         ensure_address(address, &bytes)?;
-        Ok(Some(bytes))
+        Ok(Some(Arc::from(bytes)))
     }
 }
 
