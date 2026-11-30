@@ -20,6 +20,10 @@
       "types": "./worker.d.ts",
       "default": "./src/worker.js"
     },
+    "./canonical": {
+      "types": "./src/canonical.d.ts",
+      "default": "./src/canonical.js"
+    },
     "./rustyred.wasm": "./pkg/rustyred_wasm_bg.wasm"
   },
   "files": [

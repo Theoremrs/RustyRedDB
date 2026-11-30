@@ -164,8 +164,8 @@ pub use chunk_store::{
     canonical_chunk_store_commit_hash, canonical_chunk_store_commit_preimage,
     validate_catalog_root, CatalogCommitResult, ChunkStore, ChunkStoreCatalog,
     ChunkStoreCompaction, ChunkWriteReport, CommitMeta, CommittedRoot, CompactionReport,
-    MemChunkStore, RootCatalog, DOMAIN_ROOT_CATALOG, ROOT_NAME_DOCUMENTS, ROOT_NAME_GRAPH,
-    ROOT_NAME_OBJECTS, ROOT_NAME_REDCORE,
+    MemChunkStore, RetainedChunkDeadline, RetainedChunkPin, RootCatalog, DOMAIN_ROOT_CATALOG,
+    ROOT_NAME_DOCUMENTS, ROOT_NAME_GRAPH, ROOT_NAME_OBJECTS, ROOT_NAME_REDCORE,
 };
 pub use cold_fragments::{
     ColdFragment, ColdFragmentStore, CompressionFilter, FragmentColumn, FragmentRangeResult,
@@ -490,12 +490,14 @@ pub use ranking::{
 };
 pub use reachability::{
     compact_committed_reachable, compact_committed_reachable_if_due,
-    compact_committed_reachable_with_limits, evaluate_compaction_policy, walk_committed_reachable,
-    walk_committed_reachable_with_limits, CompactionPolicy, CompactionPolicyDecision,
+    compact_committed_reachable_with_limits, compact_committed_reachable_with_retained_roots,
+    evaluate_compaction_policy, walk_committed_reachable, walk_committed_reachable_with_limits,
+    walk_committed_reachable_with_retained_roots, CompactionPolicy, CompactionPolicyDecision,
     CompactionPolicyState, CoreReachabilityCodec, PolicyCompactionOutcome, ReachabilityChild,
     ReachabilityCodec, ReachabilityCompactionReport, ReachabilityKind, ReachabilityLimits,
-    ReachabilityReport, ReachabilityStore, MAX_REACHABILITY_DEPTH, MAX_REACHABILITY_VISITS,
-    PRODUCTION_REACHABILITY_LIMITS,
+    ReachabilityReport, ReachabilityStore, RetainedRoot, RetainedRootChild, RetainedRootCodec,
+    MAX_REACHABILITY_DEPTH, MAX_REACHABILITY_VISITS, MAX_RETAINED_ROOT_CHILDREN,
+    MAX_RETAINED_ROOT_CHUNK_BYTES, PRODUCTION_REACHABILITY_LIMITS,
 };
 pub use read_model_index::{
     CompositeIndex, CompositeIndexDefinition, CompositeIndexEntry, CompositeIndexKey,

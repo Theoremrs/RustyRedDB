@@ -4,20 +4,25 @@
 // Run `npm run build` first. Needs Playwright with a Chromium it can launch.
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
-import { dirname, extname, join, normalize } from 'node:path'
+import { dirname, extname, join, normalize, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { chromium } from 'playwright'
+import { canonicalPackageRoute, installCanonicalPackage, verifyCanonicalSnapshot } from './canonical.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const TYPES = { '.js': 'text/javascript', '.wasm': 'application/wasm', '.html': 'text/html' }
 const PAGE = '<!doctype html><meta charset="utf-8"><title>oracle</title>'
+const canonicalFixture = process.env.RUSTYRED_CANONICAL_FIXTURE
+const canonical = canonicalFixture ? await installCanonicalPackage(root) : null
 
 const server = createServer(async (request, response) => {
   const path = new URL(request.url, 'http://localhost').pathname
   if (path === '/') return response.writeHead(200, { 'content-type': TYPES['.html'] }).end(PAGE)
-  const file = normalize(join(root, path))
-  if (!file.startsWith(root)) return response.writeHead(403).end()
+  const serveCanonical = canonical && path.startsWith(canonicalPackageRoute)
+  const directory = serveCanonical ? canonical.installed : root
+  const file = normalize(join(directory, serveCanonical ? path.slice(canonicalPackageRoute.length) : path))
+  if (!file.startsWith(directory + sep)) return response.writeHead(403).end()
   try {
     const body = await readFile(file)
     response.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'text/plain' }).end(body)
@@ -34,21 +39,25 @@ const check = (name, pass, detail) => {
   console.log(`${pass ? 'ok  ' : 'FAIL'} ${name}${detail === undefined ? '' : `: ${JSON.stringify(detail)}`}`)
 }
 
-const browser = await chromium.launch()
-const context = await browser.newContext()
-const page = await context.newPage()
-page.on('console', (message) => console.log(`  [page] ${message.text()}`))
-page.on('pageerror', (error) => console.log(`  [page error] ${error.message}`))
-
-const load = async () => {
-  await page.goto(origin)
-  await page.evaluate(async () => {
-    window.rr = await import('/src/index.js')
-  })
-}
-
+let browser
 try {
+  browser = await chromium.launch()
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  page.on('console', (message) => console.log(`  [page] ${message.text()}`))
+  page.on('pageerror', (error) => console.log(`  [page error] ${error.message}`))
+  const load = async () => {
+    await page.goto(origin)
+    await page.evaluate(async () => {
+      window.rr = await import('/src/index.js')
+    })
+  }
+
   await load()
+  if (canonical) {
+    check('packed browser package exposes the canonical JS and TypeScript entry', true)
+    await verifyCanonicalSnapshot(page, canonicalFixture, canonical.entry, check)
+  }
   await page.evaluate(() => window.rr.remove('oracle'))
 
   const fixture = JSON.parse(await readFile(new URL(
@@ -242,8 +251,9 @@ try {
     await window.rr.remove('shared-oracle')
   })
 } finally {
-  await browser.close()
+  await browser?.close()
   server.close()
+  await canonical?.cleanup()
 }
 
 const failed = checks.filter((entry) => !entry.pass)

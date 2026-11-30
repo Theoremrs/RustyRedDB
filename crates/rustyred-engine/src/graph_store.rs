@@ -969,9 +969,8 @@ pub(crate) fn decode_redcore_reachability_state(
 
 /// Resolve the current graph descriptors in the catalog recovered by a
 /// quiescent, read-only journal scan. The scan has verified direct named roots.
-#[cfg(unix)]
 pub(crate) fn pin_graph_snapshot(
-    store: Arc<dyn UnifiedChunkStore>,
+    store: Arc<dyn ChunkStore>,
     catalog_address: Option<Hash>,
     state_byte_limit: usize,
     point_read_byte_limit: usize,

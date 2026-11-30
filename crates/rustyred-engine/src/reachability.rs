@@ -4,6 +4,12 @@
 //! decoded only as the type carried by the edge which reached it; arbitrary
 //! body bytes are never inspected to guess a domain. Reclamation runs only
 //! after the complete typed walk succeeds.
+//!
+//! The default walk and compactor refuse catalog names without a built-in
+//! decoder. Trusted maintenance callers may opt in to additional exact names
+//! through a retained-root codec. A codec only sees admitted bytes under its
+//! own types. Such walks require bounded physical reads and retain the same
+//! depth, visit and stale-catalog checks as the default compactor.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -35,6 +41,7 @@ use crate::graph_history::{
 };
 use crate::graph_store::decode_redcore_reachability_state;
 use crate::hash::Hash;
+use crate::journal::MAX_DECODED_PAYLOAD;
 use crate::mutation_log_pages::{self, MutationLogPages};
 use crate::object_store::{decode_object_store_reachability, ObjectStoreReachability};
 use crate::vector_payload::{vector_payload_references, VectorPropertyRef};
@@ -47,6 +54,10 @@ use crate::versioned_graph::{
 pub const MAX_REACHABILITY_VISITS: usize = 1_000_000;
 /// Hard cap on a typed path from the committed catalog to a terminal chunk.
 pub const MAX_REACHABILITY_DEPTH: usize = 256;
+/// Maximum number of edges an individual trusted owner chunk can emit.
+pub const MAX_RETAINED_ROOT_CHILDREN: usize = 4_096;
+/// Maximum decoded size of one physical chunk in an owner-enabled walk.
+pub const MAX_RETAINED_ROOT_CHUNK_BYTES: usize = MAX_DECODED_PAYLOAD;
 
 /// The only chunk interpretations accepted by the reachability queue.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -179,6 +190,44 @@ pub trait ReachabilityCodec: Send + Sync {
 
     fn decode_browser_database(&self, expected_address: Hash, bytes: &[u8])
         -> GraphStoreResult<()>;
+}
+
+/// Trusted decoder for the typed chunks of one non-core catalog root.
+///
+/// Verify the entire owner format, including its domain, version, lengths,
+/// canonical encoding and trailing bytes. The walker verifies the content
+/// address and grants only borrowed, size-admitted bytes for the given type.
+pub trait RetainedRootCodec: Send + Sync {
+    /// Admission bound for an understood chunk type, or `None` for an unknown type.
+    fn max_chunk_bytes(&self, kind: u16) -> Option<usize>;
+
+    /// Validate this chunk's complete canonical format and emit its owned edges.
+    /// Bound decoded fields before allocating and propagate all emitter errors.
+    fn decode_chunk(
+        &self,
+        kind: u16,
+        address: Hash,
+        bytes: &[u8],
+        emit: &mut dyn FnMut(RetainedRootChild) -> GraphStoreResult<()>,
+    ) -> GraphStoreResult<()>;
+}
+
+/// One exact catalog name and its owner-supplied root type and decoder.
+pub struct RetainedRoot<'a> {
+    pub name: &'a str,
+    pub root_kind: u16,
+    pub codec: &'a dyn RetainedRootCodec,
+}
+
+/// Positional edges admitted from a validated owner chunk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetainedRootChild {
+    /// Another typed chunk belonging to this same registration.
+    Owned { address: Hash, kind: u16 },
+    /// A file manifest using the core canonical file decoder.
+    FileManifest(Hash),
+    /// A terminal body explicitly referenced by the owner format.
+    Terminal(Hash),
 }
 
 /// Strict codecs for the chunk formats owned by this crate.
@@ -563,7 +612,7 @@ pub const PRODUCTION_REACHABILITY_LIMITS: ReachabilityLimits = ReachabilityLimit
 #[derive(Debug)]
 struct PathNode {
     address: Hash,
-    kind: ReachabilityKind,
+    kind: WalkKind,
     parent: Option<Arc<PathNode>>,
 }
 
@@ -574,7 +623,7 @@ struct Pending {
     // operation key, so two keys pointing at one address are checked separately.
     context: Hash,
     address: Hash,
-    kind: ReachabilityKind,
+    kind: WalkKind,
     depth: usize,
     path: Arc<PathNode>,
 }
@@ -582,6 +631,27 @@ struct Pending {
 enum TraversalChildren {
     Ordinary(Vec<ReachabilityChild>),
     OperationReceipts(Vec<(ReachabilityChild, Hash)>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum WalkKind {
+    Core(ReachabilityKind),
+    Owned { registration: usize, kind: u16 },
+}
+
+#[derive(Clone, Copy)]
+struct WalkChild {
+    address: Hash,
+    kind: WalkKind,
+}
+
+impl From<ReachabilityChild> for WalkChild {
+    fn from(child: ReachabilityChild) -> Self {
+        Self {
+            address: child.address,
+            kind: WalkKind::Core(child.kind),
+        }
+    }
 }
 
 /// Walk every chunk reachable from the store's current durable catalog.
@@ -598,7 +668,25 @@ pub fn walk_committed_reachable_with_limits(
     codec: &dyn ReachabilityCodec,
     limits: ReachabilityLimits,
 ) -> GraphStoreResult<ReachabilityReport> {
-    walk_committed_reachable_impl(store, codec, limits, &mut |_, _, _| Ok(()))
+    walk_committed_reachable_impl(store, codec, &[], limits, &mut |_, _, _| Ok(()))
+}
+
+/// Walk with explicit trusted codecs for additional named roots.
+///
+/// A nonempty registration list requires a backend with bounded physical
+/// reads. Existing core codecs stay authoritative for all built-in names.
+pub fn walk_committed_reachable_with_retained_roots(
+    store: &dyn ChunkStore,
+    owners: &[RetainedRoot<'_>],
+    limits: ReachabilityLimits,
+) -> GraphStoreResult<ReachabilityReport> {
+    walk_committed_reachable_impl(
+        store,
+        &CoreReachabilityCodec,
+        owners,
+        limits,
+        &mut |_, _, _| Ok(()),
+    )
 }
 
 /// Reclaim unreachable chunks only after a complete typed walk succeeds.
@@ -622,12 +710,30 @@ pub fn compact_committed_reachable_with_limits(
     limits: ReachabilityLimits,
 ) -> GraphStoreResult<ReachabilityCompactionReport> {
     let reachability = walk_committed_reachable_with_limits(store.as_chunk_store(), codec, limits)?;
+    compact_walk(store, reachability)
+}
+
+fn compact_walk(
+    store: &dyn ReachabilityStore,
+    reachability: ReachabilityReport,
+) -> GraphStoreResult<ReachabilityCompactionReport> {
     let addresses = reachability.reachable.iter().copied().collect::<Vec<_>>();
     let compaction = store.compact_reachable(Some(reachability.catalog_root), &addresses)?;
     Ok(ReachabilityCompactionReport {
         reachability,
         compaction,
     })
+}
+
+/// Rewrite after admitting all core and registered owner roots and their descendants.
+pub fn compact_committed_reachable_with_retained_roots(
+    store: &dyn ReachabilityStore,
+    owners: &[RetainedRoot<'_>],
+    limits: ReachabilityLimits,
+) -> GraphStoreResult<ReachabilityCompactionReport> {
+    let reachability =
+        walk_committed_reachable_with_retained_roots(store.as_chunk_store(), owners, limits)?;
+    compact_walk(store, reachability)
 }
 
 /// Internal typed observation after canonical decoding, before any caller's
@@ -638,40 +744,45 @@ pub(crate) fn walk_committed_reachable_with_observer(
     limits: ReachabilityLimits,
     observer: &mut dyn FnMut(ReachabilityKind, Hash, &[u8]) -> GraphStoreResult<()>,
 ) -> GraphStoreResult<ReachabilityReport> {
-    walk_committed_reachable_impl(store, codec, limits, observer)
+    walk_committed_reachable_impl(store, codec, &[], limits, observer)
 }
 
 fn walk_committed_reachable_impl(
     store: &dyn ChunkStore,
     codec: &dyn ReachabilityCodec,
+    owners: &[RetainedRoot<'_>],
     limits: ReachabilityLimits,
     observer: &mut dyn FnMut(ReachabilityKind, Hash, &[u8]) -> GraphStoreResult<()>,
 ) -> GraphStoreResult<ReachabilityReport> {
+    validate_owner_registrations(owners)?;
+    let bounded = !owners.is_empty();
     let catalog_root = store.read_root()?.ok_or_else(|| {
         GraphStoreError::new(
             "reachability_committed_root_missing",
             "cannot traverse or compact a chunk store without a committed root",
         )
     })?;
-    let vector_designations = Arc::new(committed_vector_designations(store, catalog_root)?);
+    let vector_designations =
+        Arc::new(committed_vector_designations(store, catalog_root, bounded)?);
     let context = designation_context(&vector_designations)?;
+    let catalog_kind = WalkKind::Core(ReachabilityKind::Catalog);
 
     let root_path = Arc::new(PathNode {
         address: catalog_root,
-        kind: ReachabilityKind::Catalog,
+        kind: catalog_kind,
         parent: None,
     });
     let mut queue = VecDeque::from([Pending {
         address: catalog_root,
-        kind: ReachabilityKind::Catalog,
+        kind: catalog_kind,
         depth: 0,
         path: root_path,
         vector_designations: Arc::clone(&vector_designations),
         context,
     }]);
-    let mut assigned = HashMap::from([(catalog_root, HashSet::from([ReachabilityKind::Catalog]))]);
+    let mut assigned = HashMap::from([(catalog_root, HashSet::from([catalog_kind]))]);
     let mut visited = HashSet::new();
-    let mut scheduled = HashSet::from([(catalog_root, ReachabilityKind::Catalog, context)]);
+    let mut scheduled = HashSet::from([(catalog_root, catalog_kind, context)]);
     let mut reachable = BTreeSet::new();
     let mut max_depth = 0;
     let mut legacy_requests: Option<(GraphProllyTree, u64)> = None;
@@ -693,7 +804,37 @@ fn walk_committed_reachable_impl(
             ));
         }
 
-        let bytes = match pending.kind {
+        visited.insert((pending.address, pending.kind, pending.context));
+        reachable.insert(pending.address);
+        max_depth = max_depth.max(pending.depth);
+        let mut enqueue = |child, designations: &Arc<Vec<VectorDesignation>>, context| {
+            enqueue_child(
+                child,
+                &pending,
+                limits,
+                &mut assigned,
+                &mut queue,
+                &mut scheduled,
+                Arc::clone(designations),
+                context,
+            )
+        };
+
+        let kind = match pending.kind {
+            WalkKind::Core(kind) => kind,
+            WalkKind::Owned { registration, kind } => {
+                walk_owner_chunk(
+                    store,
+                    &owners[registration],
+                    registration,
+                    kind,
+                    pending.address,
+                    &mut |child| enqueue(child, &pending.vector_designations, pending.context),
+                )?;
+                continue;
+            }
+        };
+        let bytes = match kind {
             ReachabilityKind::OperationIndex => {
                 command_receipt::load_index_bytes(store, pending.address)?
             }
@@ -740,11 +881,18 @@ fn walk_committed_reachable_impl(
                 remaining_page_bytes -= bytes.len();
                 bytes
             }
-            _ => load_exact(store, pending.address)?,
+            _ => load_core_chunk(store, pending.address, bounded)?,
         };
+        if kind == ReachabilityKind::Catalog {
+            decode_catalog_children(pending.address, &bytes, owners, &mut |child| {
+                enqueue(child, &pending.vector_designations, pending.context)
+            })?;
+            observer(kind, pending.address, &bytes)?;
+            continue;
+        }
         // Payload interpretation follows the recorded revision, including
         // designations subsequently removed or changed in the live graph.
-        let child_designations = match pending.kind {
+        let child_designations = match kind {
             ReachabilityKind::HistoryEntry => Arc::new(
                 GraphHistoryEntry::from_bytes(pending.address, &bytes)?
                     .roots
@@ -756,7 +904,7 @@ fn walk_committed_reachable_impl(
             _ => Arc::clone(&pending.vector_designations),
         };
         let child_context = designation_context(&child_designations)?;
-        let children = match pending.kind {
+        let children = match kind {
             ReachabilityKind::HistoryRoot => {
                 let state = StoredHistoryRoot::from_bytes(pending.address, &bytes)?;
                 let root = state.graph;
@@ -797,7 +945,7 @@ fn walk_committed_reachable_impl(
                         "legacy graph request index count differs from history root",
                     ));
                 }
-                TraversalChildren::Ordinary(prolly_children(node, pending.kind)?)
+                TraversalChildren::Ordinary(prolly_children(node, kind)?)
             }
             ReachabilityKind::LegacyHistoryRequestReceipt => {
                 let (_, published_through) = legacy_requests.as_ref().ok_or_else(|| {
@@ -841,40 +989,23 @@ fn walk_committed_reachable_impl(
             }
             _ => TraversalChildren::Ordinary(decode_children(
                 codec,
-                pending.kind,
+                kind,
                 pending.address,
                 &bytes,
                 &pending.vector_designations,
             )?),
         };
 
-        observer(pending.kind, pending.address, &bytes)?;
-
-        visited.insert((pending.address, pending.kind, pending.context));
-        reachable.insert(pending.address);
-        max_depth = max_depth.max(pending.depth);
-
-        let mut enqueue = |child, context| {
-            enqueue_child(
-                child,
-                &pending,
-                limits,
-                &mut assigned,
-                &mut queue,
-                &mut scheduled,
-                Arc::clone(&child_designations),
-                context,
-            )
-        };
+        observer(kind, pending.address, &bytes)?;
         match children {
             TraversalChildren::Ordinary(children) => {
                 for child in children {
-                    enqueue(child, child_context)?;
+                    enqueue(child.into(), &child_designations, child_context)?;
                 }
             }
             TraversalChildren::OperationReceipts(children) => {
                 for (child, key) in children {
-                    enqueue(child, key)?;
+                    enqueue(child.into(), &child_designations, key)?;
                 }
             }
         }
@@ -917,8 +1048,34 @@ fn history_revision_children(roots: &GraphRevisionRoots) -> Vec<ReachabilityChil
     children
 }
 
-fn load_exact(store: &dyn ChunkStore, address: Hash) -> GraphStoreResult<Arc<[u8]>> {
-    let bytes = store.get(address)?.ok_or_else(|| {
+fn load_core_chunk(
+    store: &dyn ChunkStore,
+    address: Hash,
+    bounded: bool,
+) -> GraphStoreResult<Arc<[u8]>> {
+    if bounded {
+        return load_bounded_chunk(store, address, MAX_RETAINED_ROOT_CHUNK_BYTES);
+    }
+    verified_chunk(store.get(address)?, address)
+}
+
+fn load_bounded_chunk(
+    store: &dyn ChunkStore,
+    address: Hash,
+    max_bytes: usize,
+) -> GraphStoreResult<Arc<[u8]>> {
+    let bytes = store.get_bounded(address, max_bytes)?;
+    if bytes.as_ref().is_some_and(|bytes| bytes.len() > max_bytes) {
+        return Err(GraphStoreError::new(
+            "chunk_read_bound_refused",
+            format!("reachable chunk {address} exceeds its {max_bytes}-byte read limit"),
+        ));
+    }
+    verified_chunk(bytes, address)
+}
+
+fn verified_chunk(bytes: Option<Arc<[u8]>>, address: Hash) -> GraphStoreResult<Arc<[u8]>> {
+    let bytes = bytes.ok_or_else(|| {
         GraphStoreError::new(
             "reachability_chunk_missing",
             format!("typed reachable chunk {address} is missing"),
@@ -942,7 +1099,10 @@ fn decode_children(
     vector_designations: &[VectorDesignation],
 ) -> GraphStoreResult<Vec<ReachabilityChild>> {
     match kind {
-        ReachabilityKind::Catalog => decode_catalog_children(address, bytes),
+        ReachabilityKind::Catalog => Err(GraphStoreError::new(
+            "reachability_catalog_context_missing",
+            "catalog decoding requires its named-root registrations",
+        )),
         ReachabilityKind::LogicalProlly => {
             decode_prolly_children(address, bytes, ReachabilityKind::LogicalProlly)
         }
@@ -1027,8 +1187,9 @@ fn decode_children(
 fn committed_vector_designations(
     store: &dyn ChunkStore,
     catalog_address: Hash,
+    bounded: bool,
 ) -> GraphStoreResult<Vec<VectorDesignation>> {
-    let catalog_bytes = load_exact(store, catalog_address)?;
+    let catalog_bytes = load_core_chunk(store, catalog_address, bounded)?;
     let catalog = RootCatalog::from_bytes(&catalog_bytes)?;
     if catalog.address()? != catalog_address {
         return Err(GraphStoreError::new(
@@ -1039,7 +1200,7 @@ fn committed_vector_designations(
     let Some(state_address) = catalog.get(ROOT_NAME_REDCORE) else {
         return Ok(Vec::new());
     };
-    let state_bytes = load_exact(store, state_address)?;
+    let state_bytes = load_core_chunk(store, state_address, bounded)?;
     let state = decode_redcore_reachability_state(state_address, &state_bytes)?;
     if Some(state.logical_root) != catalog.get(ROOT_NAME_GRAPH) {
         return Err(GraphStoreError::new(
@@ -1054,8 +1215,7 @@ fn committed_vector_designations(
 ///
 /// Registration is the only way a name becomes traversable. A name that is not
 /// registered is refused by name rather than assumed reachable or assumed
-/// dead, so adding an authoritative product root is one declarative line here
-/// plus the decoder it points at.
+/// dead. Trusted owners may register additional names for an individual walk.
 const REGISTERED_ROOT_DECODERS: &[(&str, ReachabilityKind)] = &[
     (ROOT_NAME_GRAPH, ReachabilityKind::LogicalProlly),
     (ROOT_NAME_REDCORE, ReachabilityKind::RedCoreState),
@@ -1073,10 +1233,37 @@ fn registered_root_decoder(name: &str) -> Option<ReachabilityKind> {
         .map(|(_, kind)| *kind)
 }
 
+fn validate_owner_registrations(owners: &[RetainedRoot<'_>]) -> GraphStoreResult<()> {
+    let mut names = HashSet::new();
+    for owner in owners {
+        if registered_root_decoder(owner.name).is_some() {
+            return Err(GraphStoreError::new(
+                "reachability_owner_root_name_reserved",
+                format!(
+                    "catalog name {:?} belongs to a built-in decoder",
+                    owner.name
+                ),
+            ));
+        }
+        if !names.insert(owner.name) {
+            return Err(GraphStoreError::new(
+                "reachability_owner_root_duplicate",
+                format!(
+                    "catalog name {:?} has multiple registered owners",
+                    owner.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn decode_catalog_children(
     expected_address: Hash,
     bytes: &[u8],
-) -> GraphStoreResult<Vec<ReachabilityChild>> {
+    owners: &[RetainedRoot<'_>],
+    emit: &mut dyn FnMut(WalkChild) -> GraphStoreResult<()>,
+) -> GraphStoreResult<()> {
     let catalog = RootCatalog::from_bytes(bytes)?;
     let actual_address = catalog.address()?;
     if actual_address != expected_address {
@@ -1087,21 +1274,96 @@ fn decode_catalog_children(
     }
     catalog.graph_root()?;
 
-    catalog
-        .roots()
-        .iter()
-        .map(|(name, address)| {
-            let kind = registered_root_decoder(name).ok_or_else(|| {
-                GraphStoreError::new(
-                    "reachability_catalog_name_unsupported",
+    for (name, address) in catalog.roots() {
+        let kind = match registered_root_decoder(name) {
+            Some(kind) => WalkKind::Core(kind),
+            None => {
+                let Some((registration, owner)) = owners
+                    .iter()
+                    .enumerate()
+                    .find(|(_, owner)| owner.name == name.as_str())
+                else {
+                    return Err(GraphStoreError::new(
+                        "reachability_catalog_name_unsupported",
+                        format!("committed catalog name {name:?} has no registered typed reachability decoder"),
+                    ));
+                };
+                WalkKind::Owned {
+                    registration,
+                    kind: owner.root_kind,
+                }
+            }
+        };
+        emit(WalkChild {
+            address: *address,
+            kind,
+        })?;
+    }
+    Ok(())
+}
+
+fn walk_owner_chunk(
+    store: &dyn ChunkStore,
+    owner: &RetainedRoot<'_>,
+    registration: usize,
+    kind: u16,
+    address: Hash,
+    enqueue: &mut dyn FnMut(WalkChild) -> GraphStoreResult<()>,
+) -> GraphStoreResult<()> {
+    let max = owner.codec.max_chunk_bytes(kind).ok_or_else(|| {
+        GraphStoreError::new(
+            "reachability_owner_kind_unsupported",
+            format!("owner {:?} has no decoder for type {kind}", owner.name),
+        )
+    })?;
+    if max == 0 || max > MAX_RETAINED_ROOT_CHUNK_BYTES {
+        return Err(GraphStoreError::new(
+            "reachability_owner_read_limit_invalid",
+            format!(
+                "owner {:?} has an invalid read limit for type {kind}",
+                owner.name
+            ),
+        ));
+    }
+    let bytes = load_bounded_chunk(store, address, max)?;
+    let mut emitted = 0;
+    let mut refusal: Option<GraphStoreError> = None;
+    let decoded = owner
+        .codec
+        .decode_chunk(kind, address, &bytes, &mut |child| {
+            if let Some(error) = &refusal {
+                return Err(error.clone());
+            }
+            emitted += 1;
+            let result = if emitted > MAX_RETAINED_ROOT_CHILDREN {
+                Err(GraphStoreError::new(
+                    "reachability_owner_child_limit_exceeded",
                     format!(
-                        "committed catalog name {name:?} has no registered typed reachability decoder"
+                        "owner {:?} emitted too many children for {address}",
+                        owner.name
                     ),
-                )
-            })?;
-            Ok(ReachabilityChild::new(*address, kind))
-        })
-        .collect()
+                ))
+            } else {
+                enqueue(match child {
+                    RetainedRootChild::Owned { address, kind } => WalkChild {
+                        address,
+                        kind: WalkKind::Owned { registration, kind },
+                    },
+                    RetainedRootChild::FileManifest(address) => {
+                        ReachabilityChild::new(address, ReachabilityKind::FileManifest).into()
+                    }
+                    RetainedRootChild::Terminal(address) => {
+                        ReachabilityChild::new(address, ReachabilityKind::Terminal).into()
+                    }
+                })
+            };
+            if let Err(error) = &result {
+                refusal = Some(error.clone());
+            }
+            result
+        });
+    // Refuse even if the supplied decoder accidentally swallows an emitter error.
+    refusal.map_or(decoded, Err)
 }
 
 fn decode_prolly_children(
@@ -1930,12 +2192,12 @@ fn tensor_block_payload_references(node: &NodeRecord) -> GraphStoreResult<Vec<Ha
 }
 
 fn enqueue_child(
-    child: ReachabilityChild,
+    child: WalkChild,
     parent: &Pending,
     limits: ReachabilityLimits,
-    assigned: &mut HashMap<Hash, HashSet<ReachabilityKind>>,
+    assigned: &mut HashMap<Hash, HashSet<WalkKind>>,
     queue: &mut VecDeque<Pending>,
-    scheduled: &mut HashSet<(Hash, ReachabilityKind, Hash)>,
+    scheduled: &mut HashSet<(Hash, WalkKind, Hash)>,
     vector_designations: Arc<Vec<VectorDesignation>>,
     context: Hash,
 ) -> GraphStoreResult<()> {
@@ -2017,14 +2279,19 @@ fn enqueue_child(
     Ok(())
 }
 
-fn reachability_kinds_compatible(left: ReachabilityKind, right: ReachabilityKind) -> bool {
+fn reachability_kinds_compatible(left: WalkKind, right: WalkKind) -> bool {
+    use WalkKind::Core;
     left == right
-        || left.is_terminal()
-        || right.is_terminal()
-        || (left.is_prolly() && right.is_prolly())
+        || match (left, right) {
+            (Core(left), Core(right)) => {
+                left.is_terminal() || right.is_terminal() || (left.is_prolly() && right.is_prolly())
+            }
+            (Core(kind), _) | (_, Core(kind)) => kind.is_terminal(),
+            _ => false,
+        }
 }
 
-fn path_contains(path: &Arc<PathNode>, candidate: Hash, kind: ReachabilityKind) -> bool {
+fn path_contains(path: &Arc<PathNode>, candidate: Hash, kind: WalkKind) -> bool {
     let mut cursor = Some(path.as_ref());
     while let Some(node) = cursor {
         if node.address == candidate && node.kind == kind {
@@ -3789,10 +4056,344 @@ mod tests {
         assert_eq!(error.code, "reachability_type_conflict");
     }
 
+    const SYNTHETIC_ROOT: &str = "sample-records";
+    const SYNTHETIC_DESCRIPTOR: u16 = 1;
+    const SYNTHETIC_RECORD: u16 = 2;
+
+    struct SampleRootCodec;
+
+    impl super::RetainedRootCodec for SampleRootCodec {
+        fn max_chunk_bytes(&self, kind: u16) -> Option<usize> {
+            matches!(kind, SYNTHETIC_DESCRIPTOR | SYNTHETIC_RECORD).then_some(34)
+        }
+
+        fn decode_chunk(
+            &self,
+            kind: u16,
+            _address: Hash,
+            bytes: &[u8],
+            emit: &mut dyn FnMut(super::RetainedRootChild) -> GraphStoreResult<()>,
+        ) -> GraphStoreResult<()> {
+            let tag = u8::try_from(kind).expect("fixture uses single-byte types");
+            let Some(body) = bytes.strip_prefix(&[tag, 1]) else {
+                return Err(GraphStoreError::new(
+                    "sample_root_malformed",
+                    "wrong sample header",
+                ));
+            };
+            let address = Hash::from_bytes(body.try_into().map_err(|_| {
+                GraphStoreError::new("sample_root_malformed", "wrong sample length")
+            })?);
+            match kind {
+                SYNTHETIC_DESCRIPTOR => {
+                    emit(super::RetainedRootChild::Terminal(address))?;
+                    emit(super::RetainedRootChild::Owned {
+                        address,
+                        kind: SYNTHETIC_RECORD,
+                    })
+                }
+                SYNTHETIC_RECORD => emit(super::RetainedRootChild::FileManifest(address)),
+                _ => unreachable!("unregistered sample kind"),
+            }
+        }
+    }
+
+    fn sample_owner() -> super::RetainedRoot<'static> {
+        super::RetainedRoot {
+            name: SYNTHETIC_ROOT,
+            root_kind: SYNTHETIC_DESCRIPTOR,
+            codec: &SampleRootCodec,
+        }
+    }
+
+    fn sample_owner_chunk(kind: u16, address: Hash) -> Vec<u8> {
+        [
+            vec![u8::try_from(kind).unwrap(), 1],
+            address.as_bytes().to_vec(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn retained_root_codec_preserves_typed_descendants_in_a_native_file() {
+        use crate::chunk_store::{ChunkStoreCatalog, RetainedChunkDeadline};
+        use crate::rr_file::RustyRed;
+        use std::time::Duration;
+        use theorem_surface_contracts::desktop::DeviceId;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("retained.RR");
+        let file = RustyRed::create(&path, &DeviceId::new("retained-root-test")).unwrap();
+        let store = file.store().as_ref();
+        let graph = write_exact(store, &canonical_leaf_preimage(&[]).unwrap());
+        let body_bytes = b"synthetic file body";
+        let body = write_exact(store, body_bytes);
+        let manifest = FileManifest {
+            total_length: body_bytes.len() as u64,
+            whole_file_sha256: body,
+            chunks: vec![FileChunkRef {
+                address: body,
+                length: body_bytes.len() as u32,
+            }],
+        };
+        let manifest = write_exact(store, &manifest.to_bytes().unwrap());
+        let record = write_exact(store, &sample_owner_chunk(SYNTHETIC_RECORD, manifest));
+        let owner = write_exact(store, &sample_owner_chunk(SYNTHETIC_DESCRIPTOR, record));
+        let orphan = write_exact(store, b"unreferenced native chunk");
+        let catalog = store
+            .commit_catalog_updates(
+                &BTreeMap::from([
+                    (ROOT_NAME_GRAPH.to_string(), Some(graph)),
+                    (SYNTHETIC_ROOT.to_string(), Some(owner)),
+                ]),
+                global_gc_meta(1),
+            )
+            .unwrap()
+            .catalog_root;
+        let retained_bytes = b"unpublished bytes held by a reader";
+        let retained = write_exact(store, retained_bytes);
+        let pin = store
+            .retain_chunk_until(
+                retained,
+                "snapshot-reader",
+                RetainedChunkDeadline::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            compact_committed_reachable(store, &CoreReachabilityCodec)
+                .unwrap_err()
+                .code,
+            "reachability_catalog_name_unsupported",
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let compacted = super::compact_committed_reachable_with_retained_roots(
+            store,
+            &[sample_owner()],
+            super::PRODUCTION_REACHABILITY_LIMITS,
+        )
+        .unwrap();
+        assert_eq!(compacted.reachability.catalog_root, catalog);
+        assert_eq!(
+            compacted.reachability.reachable,
+            BTreeSet::from([catalog, graph, owner, record, manifest, body,])
+        );
+        assert!(store.get(orphan).unwrap().is_none());
+        assert_eq!(
+            &*store
+                .read_retained_chunk(pin, "snapshot-reader", retained_bytes.len())
+                .unwrap(),
+            retained_bytes,
+        );
+        assert!(store
+            .release_retained_chunk(pin, "snapshot-reader")
+            .unwrap());
+        let after_release = super::compact_committed_reachable_with_retained_roots(
+            store,
+            &[sample_owner()],
+            super::PRODUCTION_REACHABILITY_LIMITS,
+        )
+        .unwrap();
+        assert_eq!(after_release.reachability, compacted.reachability);
+        assert!(store.get(retained).unwrap().is_none());
+        drop(file);
+
+        let reader = RustyRed::open_read_only(&path).unwrap();
+        assert_eq!(reader.store().read_root().unwrap(), Some(catalog));
+        assert_eq!(&*reader.store().get(body).unwrap().unwrap(), body_bytes);
+        assert_eq!(
+            super::walk_committed_reachable_with_retained_roots(
+                reader.store().as_ref(),
+                &[sample_owner()],
+                super::PRODUCTION_REACHABILITY_LIMITS,
+            )
+            .unwrap(),
+            compacted.reachability,
+        );
+        assert_eq!(
+            walk_committed_reachable(reader.store().as_ref(), &CoreReachabilityCodec)
+                .unwrap_err()
+                .code,
+            "reachability_catalog_name_unsupported",
+        );
+    }
+
+    #[test]
+    fn retained_root_codecs_refuse_malformed_or_oversize_owned_chunks() {
+        let store = MemChunkStore::new();
+        let graph = write_exact(&store, &canonical_leaf_preimage(&[]).unwrap());
+        let malformed = write_exact(&store, b"terminal bytes cannot stand in for a typed record");
+        let malformed_root =
+            write_exact(&store, &sample_owner_chunk(SYNTHETIC_DESCRIPTOR, malformed));
+        let malformed_short = write_exact(&store, &[0, 1]);
+        let malformed_child_root = write_exact(
+            &store,
+            &sample_owner_chunk(SYNTHETIC_DESCRIPTOR, malformed_short),
+        );
+        let extended = [sample_owner_chunk(SYNTHETIC_DESCRIPTOR, malformed), vec![0]].concat();
+        let extended_root = write_exact(&store, &extended);
+        let orphan = write_exact(&store, b"must survive both refusals");
+        for (owner, code) in [
+            (malformed_root, "chunk_read_bound_refused"),
+            (malformed_child_root, "sample_root_malformed"),
+            (extended_root, "chunk_read_bound_refused"),
+        ] {
+            let catalog = publish_catalog(
+                &store,
+                BTreeMap::from([
+                    (ROOT_NAME_GRAPH.to_string(), graph),
+                    (SYNTHETIC_ROOT.to_string(), owner),
+                ]),
+            );
+            let count = store.chunk_count().unwrap();
+            assert_eq!(
+                super::compact_committed_reachable_with_retained_roots(
+                    &store,
+                    &[sample_owner()],
+                    super::PRODUCTION_REACHABILITY_LIMITS,
+                )
+                .unwrap_err()
+                .code,
+                code,
+            );
+            assert_eq!(store.read_root().unwrap(), Some(catalog));
+            assert_eq!(store.chunk_count().unwrap(), count);
+            assert!(store.has(orphan).unwrap());
+        }
+    }
+
+    #[test]
+    fn retained_root_codecs_obey_registration_identity_and_walk_limits() {
+        let store = MemChunkStore::new();
+        let graph = write_exact(&store, &canonical_leaf_preimage(&[]).unwrap());
+        let child = write_exact(&store, &sample_owner_chunk(SYNTHETIC_RECORD, graph));
+        let owner = write_exact(&store, &sample_owner_chunk(SYNTHETIC_DESCRIPTOR, child));
+        let orphan = write_exact(&store, b"admission refusal preserves this");
+        publish_catalog(
+            &store,
+            BTreeMap::from([
+                (ROOT_NAME_GRAPH.to_string(), graph),
+                (SYNTHETIC_ROOT.to_string(), owner),
+            ]),
+        );
+        let default = super::PRODUCTION_REACHABILITY_LIMITS;
+        let via = |owners: &[super::RetainedRoot<'_>], limits| {
+            super::compact_committed_reachable_with_retained_roots(&store, owners, limits)
+                .unwrap_err()
+                .code
+        };
+        let second = || super::RetainedRoot {
+            name: "sample-second",
+            ..sample_owner()
+        };
+        assert_eq!(
+            via(&[second()], default),
+            "reachability_catalog_name_unsupported"
+        );
+        assert_eq!(
+            via(
+                &[super::RetainedRoot {
+                    name: ROOT_NAME_GRAPH,
+                    ..sample_owner()
+                }],
+                default
+            ),
+            "reachability_owner_root_name_reserved",
+        );
+        assert_eq!(
+            via(&[sample_owner(), sample_owner()], default),
+            "reachability_owner_root_duplicate"
+        );
+        assert_eq!(
+            via(
+                &[super::RetainedRoot {
+                    root_kind: 99,
+                    ..sample_owner()
+                }],
+                default
+            ),
+            "reachability_owner_kind_unsupported",
+        );
+        assert_eq!(
+            via(&[sample_owner()], ReachabilityLimits::new(32, 1)),
+            "reachability_depth_limit_exceeded",
+        );
+        assert_eq!(
+            via(&[sample_owner()], ReachabilityLimits::new(3, 32)),
+            "reachability_visit_limit_exceeded",
+        );
+
+        publish_catalog(
+            &store,
+            BTreeMap::from([
+                (ROOT_NAME_GRAPH.to_string(), graph),
+                (SYNTHETIC_ROOT.to_string(), owner),
+                ("sample-second".to_string(), owner),
+            ]),
+        );
+        assert_eq!(
+            via(&[sample_owner(), second()], default),
+            "reachability_type_conflict",
+        );
+        assert!(store.has(orphan).unwrap());
+    }
+
+    struct ExcessChildrenCodec(Hash);
+
+    impl super::RetainedRootCodec for ExcessChildrenCodec {
+        fn max_chunk_bytes(&self, _kind: u16) -> Option<usize> {
+            Some(64)
+        }
+
+        fn decode_chunk(
+            &self,
+            _kind: u16,
+            _address: Hash,
+            _bytes: &[u8],
+            emit: &mut dyn FnMut(super::RetainedRootChild) -> GraphStoreResult<()>,
+        ) -> GraphStoreResult<()> {
+            for _ in 0..=super::MAX_RETAINED_ROOT_CHILDREN {
+                let _ignored = emit(super::RetainedRootChild::Terminal(self.0));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn retained_root_codec_cannot_hide_an_emitter_refusal() {
+        let store = MemChunkStore::new();
+        let graph = write_exact(&store, &canonical_leaf_preimage(&[]).unwrap());
+        let owner = write_exact(&store, b"synthetic fixture deliberately overproduces edges");
+        let orphan = write_exact(&store, b"failed owner walk must not reclaim anything");
+        publish_catalog(
+            &store,
+            BTreeMap::from([
+                (ROOT_NAME_GRAPH.to_string(), graph),
+                (SYNTHETIC_ROOT.to_string(), owner),
+            ]),
+        );
+        let codec = ExcessChildrenCodec(graph);
+        let registered = super::RetainedRoot {
+            codec: &codec,
+            ..sample_owner()
+        };
+        assert_eq!(
+            super::compact_committed_reachable_with_retained_roots(
+                &store,
+                &[registered],
+                super::PRODUCTION_REACHABILITY_LIMITS,
+            )
+            .unwrap_err()
+            .code,
+            "reachability_owner_child_limit_exceeded",
+        );
+        assert!(store.has(orphan).unwrap());
+    }
+
     #[test]
     fn cycle_and_configured_bounds_abort_the_walk() {
         let cycle_address = Hash::of(b"typed cycle fixture");
-        let cycle_kind = super::ReachabilityKind::PackEnvelope;
+        let cycle_kind = super::WalkKind::Core(ReachabilityKind::PackEnvelope);
         let path = Arc::new(super::PathNode {
             address: cycle_address,
             kind: cycle_kind,
@@ -3809,7 +4410,7 @@ mod tests {
         let mut assigned = HashMap::from([(cycle_address, HashSet::from([cycle_kind]))]);
         let mut queue = VecDeque::new();
         let cycle = super::enqueue_child(
-            ReachabilityChild::new(cycle_address, cycle_kind),
+            ReachabilityChild::new(cycle_address, ReachabilityKind::PackEnvelope).into(),
             &parent,
             ReachabilityLimits {
                 max_visits: 10,
@@ -3879,6 +4480,10 @@ mod tests {
             self.inner.get(addr)
         }
 
+        fn get_bounded(&self, addr: Hash, max_bytes: usize) -> GraphStoreResult<Option<Arc<[u8]>>> {
+            self.inner.get_bounded(addr, max_bytes)
+        }
+
         fn has(&self, addr: Hash) -> GraphStoreResult<bool> {
             self.inner.has(addr)
         }
@@ -3916,6 +4521,48 @@ mod tests {
     }
 
     fn assert_reachability_store(_store: &dyn ReachabilityStore) {}
+
+    #[test]
+    fn retained_root_compaction_keeps_the_existing_stale_catalog_fence() {
+        let inner = MemChunkStore::new();
+        let graph = write_exact(&inner, &canonical_leaf_preimage(&[]).unwrap());
+        let body_bytes = b"synthetic body before the race";
+        let body = write_exact(&inner, body_bytes);
+        let manifest = FileManifest {
+            total_length: body_bytes.len() as u64,
+            whole_file_sha256: body,
+            chunks: vec![FileChunkRef {
+                address: body,
+                length: body_bytes.len() as u32,
+            }],
+        };
+        let manifest = write_exact(&inner, &manifest.to_bytes().unwrap());
+        let record = write_exact(&inner, &sample_owner_chunk(SYNTHETIC_RECORD, manifest));
+        let owner = write_exact(&inner, &sample_owner_chunk(SYNTHETIC_DESCRIPTOR, record));
+        let orphan = write_exact(&inner, b"orphan must survive stale rewrite refusal");
+        let future = RootCatalog::graph(graph).write_to(&inner).unwrap();
+        publish_catalog(
+            &inner,
+            BTreeMap::from([
+                (ROOT_NAME_GRAPH.to_string(), graph),
+                (SYNTHETIC_ROOT.to_string(), owner),
+            ]),
+        );
+        let store = CatalogRaceStore::new(inner, future);
+        assert_eq!(
+            super::compact_committed_reachable_with_retained_roots(
+                &store,
+                &[sample_owner()],
+                super::PRODUCTION_REACHABILITY_LIMITS,
+            )
+            .unwrap_err()
+            .code,
+            "chunk_store_compaction_root_changed",
+        );
+        assert_eq!(store.read_root().unwrap(), Some(future));
+        assert!(store.has(orphan).unwrap());
+        assert!(store.has(body).unwrap());
+    }
 
     #[test]
     fn catalog_advance_to_old_terminal_addresses_refuses_without_deletion() {
