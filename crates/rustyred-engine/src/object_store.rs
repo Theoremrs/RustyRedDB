@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -17,7 +18,7 @@ use crate::chunk_store::{
 use crate::file_payload::{read_file_payload, FileManifestRef};
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::hash::Hash;
-use crate::journal::JournalChunkStore;
+use crate::journal::{JournalChunkStore, MAX_DECODED_PAYLOAD, MAX_ENCODED_PAYLOAD};
 use crate::reachability::packed_graph_node_payload_references;
 use crate::symbolic::canonical_json;
 use crate::versioned_graph::{
@@ -1382,25 +1383,22 @@ impl DiskObjectStore {
         kind: &str,
         hash: Hash,
     ) -> GraphStoreResult<Option<Vec<u8>>> {
-        let Some(_root) = self.legacy_root.as_ref() else {
+        if self.legacy_root.is_none() {
+            return Ok(None);
+        }
+        let qualified = self.hash_path(kind, hash, "json");
+        if let Some(bytes) =
+            read_legacy_record_file(&qualified, "read qualified legacy object-store record")?
+        {
+            return decode_bounded_legacy_record(bytes, false, MAX_DECODED_PAYLOAD).map(Some);
+        }
+        let address = hash.to_prefixed();
+        let Some(flat) = self.legacy_path(kind, &address, "json") else {
             return Ok(None);
         };
-        let qualified = self.hash_path(kind, hash, "json");
-        match fs::read(&qualified) {
-            Ok(bytes) => decompress_cold_bytes(&bytes).map(Some),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let address = hash.to_prefixed();
-                let Some(flat) = self.legacy_path(kind, &address, "json") else {
-                    return Ok(None);
-                };
-                match fs::read(flat) {
-                    Ok(bytes) => decode_legacy_bytes(&bytes).map(Some),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(error) => Err(io_err("read flat legacy object-store record")(error)),
-                }
-            }
-            Err(error) => Err(io_err("read qualified legacy object-store record")(error)),
-        }
+        read_legacy_record_file(&flat, "read flat legacy object-store record")?
+            .map(|bytes| decode_bounded_legacy_record(bytes, true, MAX_DECODED_PAYLOAD))
+            .transpose()
     }
 
     fn plan_legacy_pack_migration(
@@ -1777,6 +1775,78 @@ pub(crate) fn compress_cold_bytes(bytes: &[u8]) -> GraphStoreResult<Vec<u8>> {
 pub(crate) fn decompress_cold_bytes(bytes: &[u8]) -> GraphStoreResult<Vec<u8>> {
     zstd::stream::decode_all(bytes)
         .map_err(|error| GraphStoreError::new("cold_object_decompress", error.to_string()))
+}
+
+fn read_legacy_record_file(
+    path: &Path,
+    context: &'static str,
+) -> GraphStoreResult<Option<Vec<u8>>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_err(context)(error)),
+    };
+    let over_limit = || {
+        GraphStoreError::new(
+            "cold_legacy_encoded_bound",
+            format!("legacy object-store record exceeds {MAX_ENCODED_PAYLOAD} encoded bytes"),
+        )
+    };
+    if file.metadata().map_err(io_err(context))?.len() > MAX_ENCODED_PAYLOAD as u64 {
+        return Err(over_limit());
+    }
+    // Protect the read budget even if the input grows after the size check.
+    read_bounded(file, MAX_ENCODED_PAYLOAD)
+        .map_err(io_err(context))?
+        .map(Some)
+        .ok_or_else(over_limit)
+}
+
+fn read_bounded(mut reader: impl Read, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader.by_ref().take(limit as u64).read_to_end(&mut bytes)?;
+    if bytes.len() == limit && reader.read(&mut [0])? != 0 {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn decode_bounded_legacy_record(
+    encoded: Vec<u8>,
+    allow_raw: bool,
+    decoded_limit: usize,
+) -> GraphStoreResult<Vec<u8>> {
+    let over_limit = || {
+        GraphStoreError::new(
+            "cold_legacy_decoded_bound",
+            format!("legacy object-store record exceeds {decoded_limit} decoded bytes"),
+        )
+    };
+    if zstd::zstd_safe::get_frame_content_size(&encoded)
+        .ok()
+        .flatten()
+        .is_some_and(|size| size > decoded_limit as u64)
+    {
+        return Err(over_limit());
+    }
+    let invalid_zstd =
+        |error: io::Error| GraphStoreError::new("cold_object_decompress", error.to_string());
+    let mut decoder =
+        zstd::stream::read::Decoder::with_buffer(encoded.as_slice()).map_err(invalid_zstd)?;
+    decoder
+        .window_log_max(MAX_DECODED_PAYLOAD.ilog2())
+        .map_err(invalid_zstd)?;
+    match read_bounded(decoder, decoded_limit) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(over_limit()),
+        Err(_) if allow_raw && !encoded.starts_with(&ZSTD_MAGIC) => {
+            if encoded.len() > decoded_limit {
+                return Err(over_limit());
+            }
+            Ok(encoded)
+        }
+        Err(error) => Err(invalid_zstd(error)),
+    }
 }
 
 /// Decode a file from the validated pre-qualified flat layout. Raw fallback is
@@ -3346,6 +3416,107 @@ mod unified_tests {
         assert_eq!(store.get_object(object.hash)?, Some(object));
         drop(store);
         let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_pack_preflight_rejects_an_oversize_encoded_file() -> GraphStoreResult<()> {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DiskObjectStore::open(directory.path())?;
+        let hash = Hash::of(b"oversize legacy pack");
+        let path = store.hash_path("packs", hash, "json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        File::create(path)
+            .unwrap()
+            .set_len(65 * 1024 * 1024 + 1)
+            .unwrap();
+        let before = store.chunk_store().read_root()?;
+        assert_eq!(
+            store.preflight_pack_load(hash).unwrap_err().code,
+            "cold_legacy_encoded_bound",
+        );
+        assert_eq!(store.chunk_store().read_root()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_pack_decoding_checks_the_expanded_budget_and_complete_frame() -> GraphStoreResult<()>
+    {
+        let bytes = br#"{"record":"bounded"}"#;
+        let encoded = compress_cold_bytes(bytes)?;
+        assert_eq!(
+            decode_bounded_legacy_record(encoded.clone(), false, bytes.len())?,
+            bytes,
+        );
+        assert_eq!(
+            decode_bounded_legacy_record(encoded.clone(), false, bytes.len() - 1)
+                .unwrap_err()
+                .code,
+            "cold_legacy_decoded_bound",
+        );
+        assert_eq!(
+            decode_bounded_legacy_record(bytes.to_vec(), true, bytes.len() - 1)
+                .unwrap_err()
+                .code,
+            "cold_legacy_decoded_bound",
+        );
+        assert_eq!(
+            decode_bounded_legacy_record(encoded[..encoded.len() - 1].to_vec(), true, bytes.len())
+                .unwrap_err()
+                .code,
+            "cold_object_decompress",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_pack_migration_preserves_the_original_v1_fixture() -> GraphStoreResult<()> {
+        let fixture = include_bytes!("../tests/fixtures/legacy_graph_v1_nonempty.json");
+        let commit = Hash::parse_prefixed(
+            "sha256:2e8e8fc9604ec441706df97823b49512148d8990b2fe9cd36d54996cbb18eac3",
+        )?;
+        let expected = migrate_legacy_graph_pack_v1(fixture, commit, &BTreeMap::new())?;
+        let compressed = compress_cold_bytes(fixture)?;
+        for (qualified, bytes) in [
+            (true, compressed.as_slice()),
+            (false, compressed.as_slice()),
+            (false, fixture.as_slice()),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = DiskObjectStore::open(directory.path())?;
+            let path = if qualified {
+                store.hash_path("packs", commit, "json")
+            } else {
+                store
+                    .legacy_path("packs", &commit.to_string(), "json")
+                    .unwrap()
+            };
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            let before = store.chunk_store().read_root()?;
+            assert!(store.preflight_pack_load(commit)?);
+            assert_eq!(store.chunk_store().read_root()?, before);
+            let migrated = store.load_pack(commit)?.unwrap();
+            assert_eq!(migrated.migrated_from, Some(commit));
+            assert_eq!(migrated.pack, expected.new_pack);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_pack_migration_refuses_the_wrong_digest_before_publication() -> GraphStoreResult<()> {
+        let fixture = include_bytes!("../tests/fixtures/legacy_graph_v1_nonempty.json");
+        let wrong = Hash::of(b"wrong legacy graph pack identity");
+        let directory = tempfile::tempdir().unwrap();
+        let store = DiskObjectStore::open(directory.path())?;
+        let path = store.hash_path("packs", wrong, "json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, compress_cold_bytes(fixture)?).unwrap();
+        let before = store.chunk_store().read_root()?;
+        assert!(store.preflight_pack_load(wrong).is_err());
+        assert!(store.load_pack(wrong).is_err());
+        assert_eq!(store.chunk_store().read_root()?, before);
         Ok(())
     }
 

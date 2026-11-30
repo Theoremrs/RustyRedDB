@@ -21,3 +21,7 @@ Compaction refuses a reachable set that omits the current catalog or any named r
 Temporary lock state is the flock, not a second authoritative file. Do not copy a file while a writer still has it open.
 
 `object_store` is compiled with its `aws` feature because the history publisher names `AmazonS3Builder`. Create, open, query, and verify of a local file do not construct that client.
+
+## Legacy cold records
+
+The cold-store importer reads historical JSON objects and graph packs. The SHA-256-qualified files contain Zstandard records. The older flat files accept raw JSON or Zstandard. The reader caps each encoded record at 65 MiB and each decoded record and decoder window at 64 MiB, matching the native journal's chunk budgets. Legacy addresses and graph commitments are checked before importing a record. The original files remain available for rollback.
