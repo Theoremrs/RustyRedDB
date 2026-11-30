@@ -164,8 +164,8 @@ pub use chunk_store::{
     canonical_chunk_store_commit_hash, canonical_chunk_store_commit_preimage,
     validate_catalog_root, CatalogCommitResult, ChunkStore, ChunkStoreCatalog,
     ChunkStoreCompaction, ChunkWriteReport, CommitMeta, CommittedRoot, CompactionReport,
-    MemChunkStore, RootCatalog, DOMAIN_ROOT_CATALOG, ROOT_NAME_DOCUMENTS, ROOT_NAME_GRAPH,
-    ROOT_NAME_OBJECTS, ROOT_NAME_REDCORE,
+    MemChunkStore, RetainedChunkDeadline, RetainedChunkPin, RootCatalog, DOMAIN_ROOT_CATALOG,
+    ROOT_NAME_DOCUMENTS, ROOT_NAME_GRAPH, ROOT_NAME_OBJECTS, ROOT_NAME_REDCORE,
 };
 pub use cold_fragments::{
     ColdFragment, ColdFragmentStore, CompressionFilter, FragmentColumn, FragmentRangeResult,

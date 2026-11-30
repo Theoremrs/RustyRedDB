@@ -15,9 +15,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::chunk_store::{
-    compaction_root_changed, merge_catalog_updates, CatalogCommitResult, ChunkStore,
-    ChunkStoreCatalog, ChunkStoreCompaction, ChunkWriteReport, CommitMeta, CommittedRoot,
-    CompactionReport, RootCatalog,
+    compaction_root_changed, merge_catalog_updates, retained_chunk_missing,
+    validate_publication_key, CatalogCommitResult, ChunkPins, ChunkStore, ChunkStoreCatalog,
+    ChunkStoreCompaction, ChunkWriteReport, CommitMeta, CommittedRoot, CompactionReport,
+    RetainedChunkDeadline, RetainedChunkPin, RootCatalog,
 };
 use crate::file_lock::FileExt;
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
@@ -190,9 +191,7 @@ struct JournalState {
     index: HashMap<Hash, RecordLocation>,
     chunk_lengths: HashMap<Hash, u64>,
     committed: Option<CommittedRoot>,
-    pending_pins: HashMap<Hash, usize>,
-    bound_pending_pins: HashMap<String, JournalBoundPendingPin>,
-    claimed_pins: HashMap<Hash, usize>,
+    pins: ChunkPins,
     retained_readers: usize,
     poisoned: Option<String>,
     #[cfg(feature = "test-fault-injection")]
@@ -205,12 +204,6 @@ struct JournalState {
     injected_sync_failure: Option<(bool, bool)>,
     #[cfg(any(test, feature = "test-fault-injection"))]
     injected_claimed_release_failure: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct JournalBoundPendingPin {
-    address: Hash,
-    count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -394,9 +387,7 @@ impl JournalChunkStore {
             index,
             chunk_lengths,
             committed,
-            pending_pins: HashMap::new(),
-            bound_pending_pins: HashMap::new(),
-            claimed_pins: HashMap::new(),
+            pins: ChunkPins::default(),
             retained_readers: 0,
             poisoned: None,
             #[cfg(feature = "test-fault-injection")]
@@ -529,9 +520,7 @@ impl JournalChunkStore {
             index,
             chunk_lengths,
             committed,
-            pending_pins: HashMap::new(),
-            bound_pending_pins: HashMap::new(),
-            claimed_pins: HashMap::new(),
+            pins: ChunkPins::default(),
             retained_readers: 0,
             poisoned: None,
             #[cfg(feature = "test-fault-injection")]
@@ -734,39 +723,35 @@ impl JournalChunkStore {
         }
     }
 
-    /// Current process-local in-flight reference count for one address.
+    /// Current ordinary in-flight reference count for one address.
     pub fn in_flight_pin_count(&self, address: Hash) -> GraphStoreResult<usize> {
         let state = self.lock_state()?;
         ensure_usable(&state)?;
-        let pending =
-            journal_pending_pin_count(&state.pending_pins, &state.bound_pending_pins, address)?;
-        pending
-            .checked_add(state.claimed_pins.get(&address).copied().unwrap_or(0))
-            .ok_or_else(journal_pin_count_overflow)
+        state.pins.ordinary_count(address)
     }
 
     pub fn pending_pin_count(&self, address: Hash) -> GraphStoreResult<usize> {
         let state = self.lock_state()?;
         ensure_usable(&state)?;
-        journal_pending_pin_count(&state.pending_pins, &state.bound_pending_pins, address)
+        state.pins.pending_count(address)
     }
 
     pub fn anonymous_pending_pin_count(&self, address: Hash) -> GraphStoreResult<usize> {
         let state = self.lock_state()?;
         ensure_usable(&state)?;
-        Ok(state.pending_pins.get(&address).copied().unwrap_or(0))
+        Ok(state.pins.anonymous_count(address))
     }
 
     pub fn bound_pending_pin_count(&self, address: Hash) -> GraphStoreResult<usize> {
         let state = self.lock_state()?;
         ensure_usable(&state)?;
-        journal_bound_pending_pin_count(&state.bound_pending_pins, address)
+        state.pins.bound_count(address)
     }
 
     pub fn claimed_pin_count(&self, address: Hash) -> GraphStoreResult<usize> {
         let state = self.lock_state()?;
         ensure_usable(&state)?;
-        Ok(state.claimed_pins.get(&address).copied().unwrap_or(0))
+        Ok(state.pins.claimed_count(address))
     }
 
     fn lock_state(&self) -> GraphStoreResult<MutexGuard<'_, JournalState>> {
@@ -1140,50 +1125,14 @@ impl ChunkStore for JournalChunkStore {
     fn pin_in_flight(&self, address: Hash) -> GraphStoreResult<()> {
         let mut state = self.lock_state()?;
         ensure_usable(&state)?;
-        increment_journal_pin_count(&mut state.pending_pins, address)?;
-        Ok(())
+        state.pins.pin_pending(address)
     }
 
     fn bind_pending_in_flight(&self, address: Hash, publication_key: &str) -> GraphStoreResult<()> {
-        validate_journal_publication_key(publication_key)?;
+        validate_publication_key(publication_key)?;
         let mut state = self.lock_state()?;
         ensure_usable(&state)?;
-        if let Some(bound) = state.bound_pending_pins.get(publication_key) {
-            if bound.address != address {
-                return Err(journal_publication_key_address_conflict(
-                    publication_key,
-                    bound.address,
-                    address,
-                ));
-            }
-        }
-        if state.pending_pins.get(&address).copied().unwrap_or(0) == 0 {
-            return Err(journal_pending_pin_missing(address, publication_key));
-        }
-        let incremented_count = state
-            .bound_pending_pins
-            .get(publication_key)
-            .map(|bound| {
-                bound
-                    .count
-                    .checked_add(1)
-                    .ok_or_else(journal_pin_count_overflow)
-            })
-            .transpose()?;
-        decrement_journal_pin_count(&mut state.pending_pins, address, "pending")?;
-        if let Some(count) = incremented_count {
-            state
-                .bound_pending_pins
-                .get_mut(publication_key)
-                .expect("validated bound pending receipt")
-                .count = count;
-        } else {
-            state.bound_pending_pins.insert(
-                publication_key.to_string(),
-                JournalBoundPendingPin { address, count: 1 },
-            );
-        }
-        Ok(())
+        state.pins.bind_pending(address, publication_key)
     }
 
     fn release_bound_pending_in_flight(
@@ -1191,17 +1140,16 @@ impl ChunkStore for JournalChunkStore {
         address: Hash,
         publication_key: &str,
     ) -> GraphStoreResult<bool> {
-        validate_journal_publication_key(publication_key)?;
+        validate_publication_key(publication_key)?;
         let mut state = self.lock_state()?;
         ensure_usable(&state)?;
-        release_journal_bound_pending(&mut state.bound_pending_pins, address, publication_key)
+        state.pins.release_bound(address, publication_key)
     }
 
     fn claim_in_flight(&self, address: Hash) -> GraphStoreResult<()> {
         let mut state = self.lock_state()?;
         ensure_usable(&state)?;
-        increment_journal_pin_count(&mut state.claimed_pins, address)?;
-        Ok(())
+        state.pins.claim(address)
     }
 
     fn release_claimed_in_flight(&self, address: Hash) -> GraphStoreResult<()> {
@@ -1214,15 +1162,51 @@ impl ChunkStore for JournalChunkStore {
                 "injected claimed pin cleanup failure",
             ));
         }
-        decrement_journal_pin_count(&mut state.claimed_pins, address, "claimed")?;
-        Ok(())
+        state.pins.release_claim(address)
     }
 
     fn unpin_in_flight(&self, address: Hash) -> GraphStoreResult<()> {
         let mut state = self.lock_state()?;
         ensure_usable(&state)?;
-        decrement_journal_pin_count(&mut state.pending_pins, address, "pending")?;
-        Ok(())
+        state.pins.unpin_pending(address)
+    }
+
+    fn retain_chunk_until(
+        &self,
+        address: Hash,
+        owner: &str,
+        deadline: RetainedChunkDeadline,
+    ) -> GraphStoreResult<RetainedChunkPin> {
+        let mut state = self.lock_state()?;
+        ensure_usable(&state)?;
+        ensure_writable(&state)?;
+        if !state.index.contains_key(&address) {
+            return Err(retained_chunk_missing(address));
+        }
+        state.pins.retain(address, owner, deadline)
+    }
+
+    fn read_retained_chunk(
+        &self,
+        pin: RetainedChunkPin,
+        owner: &str,
+        max_bytes: usize,
+    ) -> GraphStoreResult<Arc<[u8]>> {
+        let mut state = self.lock_state()?;
+        ensure_usable(&state)?;
+        let address = state.pins.retained_address(pin, owner)?;
+        #[cfg(feature = "test-fault-injection")]
+        {
+            state.chunk_requests = state.chunk_requests.saturating_add(1);
+        }
+        load_verified_chunk_with_limit(&mut state, address, Some(max_bytes))?
+            .ok_or_else(|| retained_chunk_missing(address))
+    }
+
+    fn release_retained_chunk(&self, pin: RetainedChunkPin, owner: &str) -> GraphStoreResult<bool> {
+        let mut state = self.lock_state()?;
+        ensure_usable(&state)?;
+        state.pins.release_retained(pin, owner)
     }
 }
 
@@ -1295,9 +1279,7 @@ impl ChunkStoreCompaction for JournalChunkStore {
         // before their raw chunk exists, so absence is valid for pin-only
         // addresses while the writer is between those two locked operations.
         let mut keep = requested;
-        keep.extend(state.pending_pins.keys().copied());
-        keep.extend(state.bound_pending_pins.values().map(|bound| bound.address));
-        keep.extend(state.claimed_pins.keys().copied());
+        state.pins.preserve_for_compaction(&mut keep);
         if let Some(committed) = state.committed.clone() {
             let catalog = validate_catalog_in_state(&mut state, committed.root)?;
             if !keep.contains(&committed.root) {
@@ -2816,123 +2798,6 @@ fn size_overflow() -> GraphStoreError {
     )
 }
 
-fn journal_pin_count_overflow() -> GraphStoreError {
-    GraphStoreError::new(
-        "chunk_store_pin_count_overflow",
-        "in-flight chunk pin reference count overflowed",
-    )
-}
-
-fn increment_journal_pin_count(
-    pins: &mut HashMap<Hash, usize>,
-    address: Hash,
-) -> GraphStoreResult<()> {
-    let count = pins.entry(address).or_insert(0);
-    *count = count
-        .checked_add(1)
-        .ok_or_else(journal_pin_count_overflow)?;
-    Ok(())
-}
-
-fn decrement_journal_pin_count(
-    pins: &mut HashMap<Hash, usize>,
-    address: Hash,
-    state: &str,
-) -> GraphStoreResult<()> {
-    let count = pins.get_mut(&address).ok_or_else(|| {
-        GraphStoreError::new(
-            "chunk_store_pin_underflow",
-            format!("address {address} has no {state} in-flight pin to release"),
-        )
-    })?;
-    *count -= 1;
-    if *count == 0 {
-        pins.remove(&address);
-    }
-    Ok(())
-}
-
-fn journal_pending_pin_count(
-    pending: &HashMap<Hash, usize>,
-    bound: &HashMap<String, JournalBoundPendingPin>,
-    address: Hash,
-) -> GraphStoreResult<usize> {
-    pending
-        .get(&address)
-        .copied()
-        .unwrap_or(0)
-        .checked_add(journal_bound_pending_pin_count(bound, address)?)
-        .ok_or_else(journal_pin_count_overflow)
-}
-
-fn journal_bound_pending_pin_count(
-    bound: &HashMap<String, JournalBoundPendingPin>,
-    address: Hash,
-) -> GraphStoreResult<usize> {
-    bound
-        .values()
-        .filter(|candidate| candidate.address == address)
-        .try_fold(0_usize, |total, candidate| {
-            total
-                .checked_add(candidate.count)
-                .ok_or_else(journal_pin_count_overflow)
-        })
-}
-
-fn validate_journal_publication_key(publication_key: &str) -> GraphStoreResult<()> {
-    if publication_key.trim().is_empty() {
-        return Err(GraphStoreError::new(
-            "chunk_store_publication_key_invalid",
-            "in-flight publication key must be non-empty",
-        ));
-    }
-    Ok(())
-}
-
-fn journal_pending_pin_missing(address: Hash, publication_key: &str) -> GraphStoreError {
-    GraphStoreError::new(
-        "chunk_store_pending_pin_missing",
-        format!("address {address} has no anonymous pending pin to bind as {publication_key:?}"),
-    )
-}
-
-fn journal_publication_key_address_conflict(
-    publication_key: &str,
-    bound_address: Hash,
-    requested_address: Hash,
-) -> GraphStoreError {
-    GraphStoreError::new(
-        "chunk_store_publication_key_address_conflict",
-        format!(
-            "publication key {publication_key:?} is already bound to {bound_address}, not {requested_address}"
-        ),
-    )
-}
-
-fn release_journal_bound_pending(
-    bound: &mut HashMap<String, JournalBoundPendingPin>,
-    address: Hash,
-    publication_key: &str,
-) -> GraphStoreResult<bool> {
-    let Some(receipt) = bound.get_mut(publication_key) else {
-        return Ok(false);
-    };
-    if receipt.address != address {
-        return Err(GraphStoreError::new(
-            "chunk_store_pending_pin_address_mismatch",
-            format!(
-                "publication key {publication_key:?} is bound to {}, not {address}",
-                receipt.address
-            ),
-        ));
-    }
-    receipt.count -= 1;
-    if receipt.count == 0 {
-        bound.remove(publication_key);
-    }
-    Ok(true)
-}
-
 fn total_logical_bytes(mut lengths: impl Iterator<Item = u64>) -> GraphStoreResult<u64> {
     lengths.try_fold(0_u64, |total, length| {
         total.checked_add(length).ok_or_else(size_overflow)
@@ -3084,6 +2949,131 @@ mod tests {
         let catalog_address = Hash::of(&catalog_bytes);
         store.write(&[(catalog_address, &catalog_bytes)]).unwrap();
         (graph, catalog_address)
+    }
+
+    #[test]
+    fn retained_chunk_pins_keep_active_data_and_expire_without_touching_ordinary_pins() {
+        let fixture = TestJournal::new("retained-chunks");
+        let store = JournalChunkStore::open(&fixture.path).unwrap();
+        let (graph, catalog) = chunk_store_write_graph_catalog(&store, b"catalog graph");
+        store.commit(catalog, chunk_store_meta(1)).unwrap();
+        let live = [catalog, graph];
+        let active_bytes = b"active retention";
+        let active = Hash::of(active_bytes);
+        store.write(&[(active, active_bytes)]).unwrap();
+        let original_len = fs::metadata(&fixture.path).unwrap().len();
+        let active_pin = store
+            .retain_chunk_until(
+                active,
+                "reader",
+                RetainedChunkDeadline::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        assert_eq!(fs::metadata(&fixture.path).unwrap().len(), original_len);
+        store.pin_in_flight(active).unwrap();
+        store.pin_in_flight(active).unwrap();
+        store.bind_pending_in_flight(active, "producer").unwrap();
+        store.claim_in_flight(active).unwrap();
+        assert_eq!(store.anonymous_pending_pin_count(active).unwrap(), 1);
+        assert_eq!(store.bound_pending_pin_count(active).unwrap(), 1);
+        assert_eq!(store.claimed_pin_count(active).unwrap(), 1);
+        assert_eq!(store.in_flight_pin_count(active).unwrap(), 3);
+        assert_eq!(
+            store
+                .release_retained_chunk(active_pin, "other")
+                .unwrap_err()
+                .code,
+            "chunk_store_retained_pin_owner_mismatch"
+        );
+        assert_eq!(
+            store
+                .read_retained_chunk(active_pin, "reader", 1)
+                .unwrap_err()
+                .code,
+            "chunk_read_bound_refused"
+        );
+        store.unpin_in_flight(active).unwrap();
+        assert!(store
+            .release_bound_pending_in_flight(active, "producer")
+            .unwrap());
+        store.release_claimed_in_flight(active).unwrap();
+        store.compact_reachable(Some(catalog), &live).unwrap();
+        assert_eq!(
+            &*store.read_retained_chunk(active_pin, "reader", 64).unwrap(),
+            active_bytes
+        );
+
+        let expiring_bytes = b"expired retention";
+        let expiring = Hash::of(expiring_bytes);
+        store.write(&[(expiring, expiring_bytes)]).unwrap();
+        store.pin_in_flight(expiring).unwrap();
+        let deadline = RetainedChunkDeadline::now() + Duration::from_millis(500);
+        let expired_pin = store
+            .retain_chunk_until(expiring, "reader", deadline)
+            .unwrap();
+        thread::sleep(deadline.saturating_duration_since(RetainedChunkDeadline::now()));
+        assert_eq!(
+            store
+                .read_retained_chunk(expired_pin, "reader", 64)
+                .unwrap_err()
+                .code,
+            "chunk_store_retained_pin_inactive"
+        );
+        store.compact_reachable(Some(catalog), &live).unwrap();
+        assert!(!store.release_retained_chunk(expired_pin, "reader").unwrap());
+        assert_eq!(store.anonymous_pending_pin_count(expiring).unwrap(), 1);
+        assert!(store.get(expiring).unwrap().is_some());
+        store.unpin_in_flight(expiring).unwrap();
+        assert!(store.release_retained_chunk(active_pin, "reader").unwrap());
+        store.compact_reachable(Some(catalog), &live).unwrap();
+        assert!(store.get(active).unwrap().is_none());
+        assert!(store.get(expiring).unwrap().is_none());
+    }
+
+    #[test]
+    fn retained_chunk_pins_do_not_authorize_reclamation_after_unknown_commit() {
+        let fixture = TestJournal::new("retention-indeterminate-root");
+        let store = JournalChunkStore::open(&fixture.path).unwrap();
+        let (graph, catalog) = chunk_store_write_graph_catalog(&store, b"committed graph");
+        let pin = store
+            .retain_chunk_until(
+                graph,
+                "reader",
+                RetainedChunkDeadline::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+        store.claim_in_flight(graph).unwrap();
+        store.inject_root_sync_failure_for_test(true, true);
+        assert_eq!(
+            store.commit(catalog, chunk_store_meta(1)).unwrap_err().code,
+            "chunk_store_journal_poisoned"
+        );
+        assert_eq!(
+            store
+                .release_retained_chunk(pin, "reader")
+                .unwrap_err()
+                .code,
+            "chunk_store_journal_poisoned"
+        );
+        assert_eq!(
+            store.compact_reachable(None, &[]).unwrap_err().code,
+            "chunk_store_journal_poisoned"
+        );
+        drop(store);
+
+        let reopened = JournalChunkStore::open(&fixture.path).unwrap();
+        assert_eq!(reopened.read_root().unwrap(), Some(catalog));
+        assert_eq!(
+            reopened
+                .read_retained_chunk(pin, "reader", 64)
+                .unwrap_err()
+                .code,
+            "chunk_store_retained_pin_inactive"
+        );
+        reopened
+            .compact_reachable(Some(catalog), &[catalog, graph])
+            .unwrap();
+        assert_eq!(&*reopened.get(graph).unwrap().unwrap(), b"committed graph");
     }
 
     #[test]
