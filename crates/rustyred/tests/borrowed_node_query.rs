@@ -120,3 +120,64 @@ fn node_queries_do_not_copy_unprojected_properties() {
         .unwrap();
     assert_eq!(whole_body.rows, vec![vec![json!("x".repeat(BODY_BYTES))]]);
 }
+
+#[cfg(unix)]
+#[test]
+fn reopened_query_reads_the_new_revision_while_a_cold_value_retains_the_old_one() {
+    use rustyred::{DatabaseValue, GraphMutation, GraphMutationBatch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parts.RR");
+    let part = |id: &str, stock: u64| {
+        NodeRecord::new(
+            id,
+            ["Part"],
+            json!({"stock": stock, "description": "x".repeat(BODY_BYTES)}),
+        )
+    };
+    let mut db = Database::create(&path).unwrap();
+    db.mutate(GraphMutationBatch::new([
+        GraphMutation::NodeUpsert(part("widget", 2)),
+        GraphMutation::NodeUpsert(part("spare", 3)),
+    ]))
+    .unwrap();
+    let first_basis = db.value().unwrap().basis().clone();
+    drop(db);
+    let first = DatabaseValue::open_read_only(&path).unwrap();
+    assert_eq!(first.basis(), &first_basis);
+
+    let mut db = Database::open(&path).unwrap();
+    db.upsert_node(part("widget", 7)).unwrap();
+    let second_basis = db.value().unwrap().basis().clone();
+    assert_eq!(second_basis.revision(), first_basis.revision() + 1);
+    drop(db);
+
+    let db = Database::open_read_only(&path).unwrap();
+    let (result, allocations) = measure(|| {
+        db.query(
+            "MATCH (p:Part) RETURN count(p) AS parts, sum(p.stock) AS stock",
+            &BTreeMap::new(),
+        )
+        .unwrap()
+    });
+    assert_eq!(result.columns, ["parts", "stock"]);
+    assert_eq!(result.rows, vec![vec![json!(2), json!(10)]]);
+    assert!(!result.truncated);
+    assert_eq!(
+        allocations, 0,
+        "reopened query copied unselected descriptions"
+    );
+    drop(db);
+
+    let second = DatabaseValue::open_read_only(&path).unwrap();
+    assert_eq!(second.basis(), &second_basis);
+    assert_eq!(
+        second.get_node("widget").unwrap().unwrap().properties["stock"],
+        7
+    );
+    assert_eq!(
+        first.get_node("widget").unwrap().unwrap().properties["stock"],
+        2
+    );
+    assert_eq!(first.basis(), &first_basis);
+}
