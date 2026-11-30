@@ -219,8 +219,15 @@ impl RootCatalog {
 
     /// Verify that every root directly named by this catalog exists.
     pub fn validate_named_roots(&self, store: &dyn ChunkStore) -> GraphStoreResult<()> {
+        self.validate_named_roots_with(|address| store.get(address))
+    }
+
+    fn validate_named_roots_with(
+        &self,
+        mut read: impl FnMut(Hash) -> GraphStoreResult<Option<Arc<[u8]>>>,
+    ) -> GraphStoreResult<()> {
         for (name, root) in &self.roots {
-            if store.get(*root)?.is_none() {
+            if read(*root)?.is_none() {
                 return Err(GraphStoreError::new(
                     "chunk_store_named_root_missing",
                     format!("root catalog entry {name:?} points to missing chunk {root}"),
@@ -246,7 +253,14 @@ pub fn validate_catalog_root(
     store: &dyn ChunkStore,
     catalog_address: Hash,
 ) -> GraphStoreResult<RootCatalog> {
-    let bytes = store.get(catalog_address)?.ok_or_else(|| {
+    validate_catalog_root_with_reader(catalog_address, |address| store.get(address))
+}
+
+pub(crate) fn validate_catalog_root_with_reader(
+    catalog_address: Hash,
+    mut read: impl FnMut(Hash) -> GraphStoreResult<Option<Arc<[u8]>>>,
+) -> GraphStoreResult<RootCatalog> {
+    let bytes = read(catalog_address)?.ok_or_else(|| {
         GraphStoreError::new(
             "chunk_store_catalog_missing",
             format!("committed root catalog {catalog_address} is missing"),
@@ -261,7 +275,7 @@ pub fn validate_catalog_root(
         ));
     }
     catalog.graph_root()?;
-    catalog.validate_named_roots(store)?;
+    catalog.validate_named_roots_with(read)?;
     Ok(catalog)
 }
 
