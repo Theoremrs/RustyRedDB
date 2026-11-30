@@ -131,7 +131,15 @@ fn check_competing_reservations(
         db.preview_command(&fresh_competitor, after_first, command),
         Err(CommandError::Rejected(error)) if error.code == "insufficient_part_stock"
     ));
-    assert!(db.lookup_operation(&fresh_competitor)?.is_none());
+    assert!(db.resolve_operation(&fresh_competitor)?.is_none());
+    assert!(matches!(
+        db.commit_command(&fresh_competitor, after_first, command),
+        Err(CommandError::Rejected(error)) if error.code == "insufficient_part_stock"
+    ));
+    assert!(matches!(
+        db.resolve_operation(&fresh_competitor)?,
+        Some(rustyred::CommandResolution::Rejected(receipt)) if receipt.code == "insufficient_part_stock"
+    ));
     assert_eq!(db.value()?.basis(), after_first);
     Ok(())
 }
@@ -235,6 +243,55 @@ mod tests {
             "reservation:sha256:6fec4948eddcee17e674b98ae79718b510c1bf29d742643801ee3761d481955d"
         );
         assert_eq!(output["current_available_quantity"], 1);
+    }
+
+    #[test]
+    fn refused_reservation_keeps_its_original_outcome_after_replenishment() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("parts.rr");
+        let mut db = fresh_catalog(&path).unwrap();
+        let basis = db.value().unwrap().basis().clone();
+        let id = OperationId::new("workshop", "order-sold-out").unwrap();
+        let command = ReservePart {
+            part_id: PART_ID,
+            quantity: NonZeroU64::new(6).unwrap(),
+        };
+        let refusal = db.commit_command(&id, &basis, &command).unwrap_err();
+        assert!(
+            matches!(&refusal, CommandError::Rejected(error) if error.code == "insufficient_part_stock")
+        );
+        assert_eq!(db.value().unwrap().basis(), &basis);
+        assert!(matches!(
+            db.resolve_operation(&id).unwrap(),
+            Some(rustyred::CommandResolution::Rejected(_))
+        ));
+        let mut inventory = db.value().unwrap().get_node(PART_ID).unwrap().unwrap();
+        inventory.properties["available_quantity"] = json!(9);
+        db.upsert_node(inventory).unwrap();
+        drop(db);
+
+        let mut db = Database::open(&path).unwrap();
+        let replenished = db.value().unwrap().basis().clone();
+        assert_eq!(
+            db.commit_command(&id, &basis, &command).unwrap_err(),
+            refusal
+        );
+        assert!(matches!(
+            db.commit_command(&id, &replenished, &command),
+            Err(CommandError::Conflict(_))
+        ));
+        let new_order = OperationId::new("workshop", "order-replenished").unwrap();
+        db.commit_command(&new_order, &replenished, &command)
+            .unwrap();
+        assert_eq!(
+            db.value()
+                .unwrap()
+                .get_node(PART_ID)
+                .unwrap()
+                .unwrap()
+                .properties["available_quantity"],
+            3
+        );
     }
 
     #[test]

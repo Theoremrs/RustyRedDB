@@ -71,6 +71,10 @@ impl EmbeddedCommand for ReservePart<'_> {
         })
     }
 
+    fn is_terminal_rejection(&self, error: &Error) -> bool {
+        error.code == "insufficient_part_stock"
+    }
+
     fn validate_candidate(&self, candidate: &CommandCandidate<'_>) -> Result<(), Error> {
         let (_, remaining) = self.decrement_inventory(candidate.before())?;
         let [reservation_id, intent_id] = output_node_ids(candidate.operation());
