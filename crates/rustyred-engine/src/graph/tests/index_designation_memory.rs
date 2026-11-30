@@ -74,6 +74,52 @@ fn unrelated_records() -> impl Iterator<Item = NodeRecord> {
 }
 
 #[test]
+fn cached_memory_document_page_bounds_candidate_and_payload_allocations() {
+    let mut store = InMemoryGraphStore::new();
+    let long_id = "document".repeat(20);
+    for number in 0..512 {
+        store
+            .upsert_node(NodeRecord::new(
+                format!("{long_id}:{number:04}"),
+                ["MemoryDocument"],
+                json!({"tenant_slug": "a", "status": "active", "updated_at": format!("{number:04}")}),
+            ))
+            .unwrap();
+    }
+    for number in 512..536 {
+        store
+            .upsert_node(NodeRecord::new(
+                format!("{long_id}:{number:04}"),
+                ["MemoryDocument"],
+                json!({
+                    "tenant_slug": "a",
+                    "status": "deleted",
+                    "updated_at": format!("{number:04}"),
+                    "content": "x".repeat(PAYLOAD_BYTES),
+                }),
+            ))
+            .unwrap();
+    }
+    let expected_id = format!("{long_id}:0511");
+    let query = crate::MemoryDocumentQuery::tenant("a").with_limit(1);
+    store
+        .try_memory_documents_by_updated_at(query.clone())
+        .unwrap();
+    let measure = |query| {
+        requested_bytes(|| {
+            let result = store.try_memory_documents_by_updated_at(query).unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].id, expected_id);
+        })
+    };
+
+    let status_page_bytes = measure(query.clone().with_status("active"));
+    let all_statuses_page_bytes = measure(query);
+    eprintln!("memory document page allocations status={status_page_bytes}B all_statuses={all_statuses_page_bytes}B");
+    assert!(status_page_bytes <= ALLOCATION_BUDGET && all_statuses_page_bytes <= ALLOCATION_BUDGET);
+}
+
+#[test]
 fn recovered_vector_designation_does_not_copy_unrelated_records() {
     let mut baseline = InMemoryGraphStore::new();
     for (id, embedding) in [("doc:a", [1, 0]), ("doc:b", [0, 1]), ("doc:gone", [1, 1])] {

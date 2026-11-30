@@ -1224,6 +1224,119 @@ fn memory_documents_by_updated_at_pages_from_tenant_status_index() {
 }
 
 #[test]
+fn memory_document_pages_preserve_ties_after_residual_filters() {
+    let mut store = InMemoryGraphStore::new();
+    for number in 0..50 {
+        let status = if number % 2 == 0 { "active" } else { "deleted" };
+        store
+            .upsert_node(memory_doc(
+                &format!("tie-{number:02}"),
+                "A|λ",
+                status,
+                "2026-06-27T00:00:03Z",
+            ))
+            .unwrap();
+    }
+    for (id, tenant, time) in [
+        ("at-upper-bound", "A|λ", "2026-06-27T00:00:04Z"),
+        ("below-lower-bound", "A|λ", "2026-06-27T00:00:02Z"),
+        ("other-tenant", "A|λ|", "2026-06-27T00:00:03Z"),
+    ] {
+        store
+            .upsert_node(memory_doc(id, tenant, "active", time))
+            .unwrap();
+    }
+
+    let page = store.memory_documents_by_updated_at(
+        MemoryDocumentQuery::tenant(" A|λ ")
+            .with_since("2026-06-27T00:00:03Z")
+            .with_before("2026-06-27T00:00:04Z")
+            .with_limit(18),
+    );
+    let ids: Vec<_> = page
+        .iter()
+        .map(|node| node.properties["doc_id"].as_str().unwrap())
+        .collect();
+    let expected: Vec<_> = (0..50)
+        .rev()
+        .filter(|number| number % 2 == 0)
+        .take(18)
+        .map(|number| format!("tie-{number:02}"))
+        .collect();
+    assert_eq!(ids, expected);
+}
+
+#[test]
+fn memory_document_lens_accepts_custom_ordered_prefix_scans() {
+    use crate::access_method::{
+        AccessMethod, AccessMethodRegistry, AccessMethodRow, AmResult, Cost, Predicate, RowChange,
+        RowIdStream,
+    };
+    use std::sync::Arc;
+
+    struct CustomOrdered;
+
+    impl AccessMethod for CustomOrdered {
+        fn name(&self) -> &'static str {
+            "ordered"
+        }
+        fn supports(&self, _: &str, _: &Predicate) -> bool {
+            true
+        }
+        fn cost(&self, _: &str, _: &Predicate) -> Option<Cost> {
+            None
+        }
+        fn scan(&self, relation: &str, predicate: &Predicate) -> AmResult<RowIdStream> {
+            assert_eq!(relation, "memorydocument");
+            assert_eq!(
+                predicate,
+                &Predicate::Prefix {
+                    column: "tenant_status_updated_at".into(),
+                    prefix: "8:Tenant-A|6:active|".into(),
+                }
+            );
+            Ok(RowIdStream::new(
+                vec![
+                    "memory:document:Tenant-A:older".into(),
+                    "memory:document:Tenant-A:newer".into(),
+                    "memory:document:Tenant-B:wrong".into(),
+                ],
+                3,
+            ))
+        }
+        fn rebuild_from_graph_rows(&self, _: &[AccessMethodRow]) -> AmResult<()> {
+            Ok(())
+        }
+        fn on_write(&self, _: &RowChange) -> AmResult<()> {
+            Ok(())
+        }
+    }
+
+    let mut store = InMemoryGraphStore::new();
+    store
+        .upsert_node(memory_doc("older", "Tenant-A", "active", "01"))
+        .unwrap();
+    store
+        .upsert_node(memory_doc("newer", "Tenant-A", "active", "02"))
+        .unwrap();
+    store
+        .upsert_node(memory_doc("wrong", "Tenant-B", "active", "03"))
+        .unwrap();
+    let mut registry = AccessMethodRegistry::new();
+    registry.register(CustomOrdered);
+    let result = crate::MemoryDocumentLens::bind_with_registry(&store, Arc::new(registry))
+        .unwrap()
+        .query(
+            MemoryDocumentQuery::tenant("Tenant-A")
+                .with_status("active")
+                .with_limit(1),
+        )
+        .unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].id, "memory:document:Tenant-A:newer");
+}
+
+#[test]
 fn memory_documents_by_updated_at_excludes_nodes_that_expire_after_indexing() {
     let mut store = InMemoryGraphStore::new();
     let expires_at_ms = now_ms().saturating_add(250);
