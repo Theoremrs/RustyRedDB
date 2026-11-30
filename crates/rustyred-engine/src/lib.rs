@@ -449,8 +449,8 @@ pub use narrative::{
 pub use node_state::{NodeStateBlock, NodeStateChannel};
 pub use object_store::content_hash_bytes;
 pub use object_store::{
-    ColdObjectStore, DiskObjectStore, InMemoryObjectStore, LoadedColdObject, LoadedColdPack,
-    PrivateManifestSlot, StagedRawPayload, UnifiedChunkStore,
+    ColdObjectStore, DiskObjectStore, InMemoryObjectStore, LegacyPackRestoreBudget,
+    LoadedColdObject, LoadedColdPack, PrivateManifestSlot, StagedRawPayload, UnifiedChunkStore,
 };
 pub use ordered::{
     EvictionFrontier, OrderedDesignation, OrderedIndex, OrderedIndexRegistry, OrderedMember,

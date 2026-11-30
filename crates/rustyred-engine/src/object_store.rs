@@ -124,6 +124,30 @@ pub struct LoadedColdObject {
     pub migrated_from: Option<Hash>,
 }
 
+/// Admission limits for one legacy v1 graph pack and its distinct ancestors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LegacyPackRestoreBudget {
+    pub max_packs: usize,
+    pub max_decoded_bytes: usize,
+}
+
+impl Default for LegacyPackRestoreBudget {
+    fn default() -> Self {
+        Self {
+            max_packs: 1024,
+            max_decoded_bytes: 128 * 1024 * 1024,
+        }
+    }
+}
+
+struct LegacyPackRestorePlan {
+    packs_remaining: usize,
+    bytes_remaining: usize,
+    migrated_parents: BTreeMap<String, Hash>,
+    visiting: BTreeSet<Hash>,
+    migrations: Vec<LegacyGraphPackMigration>,
+}
+
 /// In-RAM cold store. For tests and the in-process default only -- it does NOT
 /// survive a restart, so it cannot satisfy the durability acceptance criterion;
 /// use [`DiskObjectStore`] (or the Postgres catalog) for a real cold tier.
@@ -221,6 +245,7 @@ pub struct DiskObjectStore {
     store: Arc<dyn UnifiedChunkStore>,
     legacy_root: Option<PathBuf>,
     diagnostic_root: PathBuf,
+    legacy_pack_restore_budget: LegacyPackRestoreBudget,
     index_update: Arc<Mutex<()>>,
     observed_raw: Arc<Mutex<BTreeMap<Hash, ()>>>,
     #[cfg(test)]
@@ -553,6 +578,7 @@ impl DiskObjectStore {
             store,
             legacy_root,
             diagnostic_root,
+            legacy_pack_restore_budget: LegacyPackRestoreBudget::default(),
             index_update,
             observed_raw: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
@@ -562,6 +588,13 @@ impl DiskObjectStore {
             facade.ensure_root_catalog()?;
         }
         Ok(facade)
+    }
+
+    /// Allow an operator to set the limits for an individual restore on this
+    /// facade. Per-record and parent-depth limits still apply.
+    pub fn with_legacy_pack_restore_budget(mut self, budget: LegacyPackRestoreBudget) -> Self {
+        self.legacy_pack_restore_budget = budget;
+        self
     }
 
     /// Clone the already-open physical backend used by this typed facade.
@@ -623,7 +656,7 @@ impl DiskObjectStore {
     }
 
     #[cfg(test)]
-    fn install_before_catalog_commit_hook(
+    pub(crate) fn install_before_catalog_commit_hook(
         &self,
         hook: impl FnOnce() -> GraphStoreResult<()> + Send + 'static,
     ) -> GraphStoreResult<()> {
@@ -957,17 +990,27 @@ impl DiskObjectStore {
             return Ok(physical);
         }
         index.payloads.insert(semantic, next);
-        let index_bytes = encode_object_store_index(&index)?;
+        self.publish_object_index(&publication, &index, message)?;
+        publication.finish_after_publication();
+        Ok(physical)
+    }
+
+    fn publish_object_index(
+        &self,
+        publication: &ChunkPublicationWindow<dyn UnifiedChunkStore>,
+        index: &ObjectStoreIndex,
+        message: &'static str,
+    ) -> GraphStoreResult<()> {
+        let index_bytes = encode_object_store_index(index)?;
         let index_address = Hash::of(&index_bytes);
-        self.write_verified_to(&publication, index_address, &index_bytes)?;
+        self.write_verified_to(publication, index_address, &index_bytes)?;
         #[cfg(test)]
         self.run_before_catalog_commit_hook()?;
         self.store.commit_catalog_updates(
             &BTreeMap::from([(ROOT_NAME_OBJECTS.to_string(), Some(index_address))]),
             internal_commit_meta(message),
         )?;
-        publication.finish_after_publication();
-        Ok(physical)
+        Ok(())
     }
 
     fn indexed_payload(
@@ -1331,7 +1374,7 @@ impl DiskObjectStore {
         Ok(true)
     }
 
-    /// Validate the requested pack and its complete bounded v1 parent chain
+    /// Validate the requested pack and its complete bounded v1 ancestry
     /// without publishing any replacement packs or advancing the catalog.
     pub fn preflight_pack_load(&self, commit_hash: Hash) -> GraphStoreResult<bool> {
         if let Some((physical, bytes)) =
@@ -1351,22 +1394,7 @@ impl DiskObjectStore {
                 verify_pack_address(commit_hash, &pack)?;
             }
             LEGACY_GRAPH_CHUNK_FORMAT_VERSION => {
-                let mut parent_map = BTreeMap::new();
-                let mut visiting = BTreeSet::new();
-                let mut plans = Vec::new();
-                self.plan_legacy_pack_migration(
-                    commit_hash,
-                    0,
-                    &mut parent_map,
-                    &mut visiting,
-                    &mut plans,
-                )?;
-                if !parent_map.contains_key(&commit_hash.to_prefixed()) {
-                    return Err(GraphStoreError::new(
-                        "legacy_graph_pack_plan_incomplete",
-                        format!("migration plan omitted requested pack {commit_hash}"),
-                    ));
-                }
+                self.plan_legacy_pack_restore(commit_hash, bytes)?;
             }
             version => {
                 return Err(GraphStoreError::new(
@@ -1383,6 +1411,15 @@ impl DiskObjectStore {
         kind: &str,
         hash: Hash,
     ) -> GraphStoreResult<Option<Vec<u8>>> {
+        self.read_legacy_record_bytes_bounded(kind, hash, MAX_DECODED_PAYLOAD)
+    }
+
+    fn read_legacy_record_bytes_bounded(
+        &self,
+        kind: &str,
+        hash: Hash,
+        decoded_limit: usize,
+    ) -> GraphStoreResult<Option<Vec<u8>>> {
         if self.legacy_root.is_none() {
             return Ok(None);
         }
@@ -1390,24 +1427,39 @@ impl DiskObjectStore {
         if let Some(bytes) =
             read_legacy_record_file(&qualified, "read qualified legacy object-store record")?
         {
-            return decode_bounded_legacy_record(bytes, false, MAX_DECODED_PAYLOAD).map(Some);
+            return decode_bounded_legacy_record(bytes, false, decoded_limit).map(Some);
         }
         let address = hash.to_prefixed();
         let Some(flat) = self.legacy_path(kind, &address, "json") else {
             return Ok(None);
         };
         read_legacy_record_file(&flat, "read flat legacy object-store record")?
-            .map(|bytes| decode_bounded_legacy_record(bytes, true, MAX_DECODED_PAYLOAD))
+            .map(|bytes| decode_bounded_legacy_record(bytes, true, decoded_limit))
             .transpose()
+    }
+
+    fn plan_legacy_pack_restore(
+        &self,
+        old_commit: Hash,
+        root_bytes: Vec<u8>,
+    ) -> GraphStoreResult<Vec<LegacyGraphPackMigration>> {
+        let mut plan = LegacyPackRestorePlan {
+            packs_remaining: self.legacy_pack_restore_budget.max_packs,
+            bytes_remaining: self.legacy_pack_restore_budget.max_decoded_bytes,
+            migrated_parents: BTreeMap::new(),
+            visiting: BTreeSet::new(),
+            migrations: Vec::new(),
+        };
+        self.plan_legacy_pack_migration(old_commit, Some(root_bytes), 0, &mut plan)?;
+        Ok(plan.migrations)
     }
 
     fn plan_legacy_pack_migration(
         &self,
         old_commit: Hash,
+        root_bytes: Option<Vec<u8>>,
         depth: usize,
-        migrated_parents: &mut BTreeMap<String, Hash>,
-        visiting: &mut BTreeSet<Hash>,
-        plans: &mut Vec<LegacyGraphPackMigration>,
+        plan: &mut LegacyPackRestorePlan,
     ) -> GraphStoreResult<()> {
         if depth > MAX_LEGACY_PACK_PARENT_DEPTH {
             return Err(GraphStoreError::new(
@@ -1417,23 +1469,55 @@ impl DiskObjectStore {
                 ),
             ));
         }
-        if migrated_parents.contains_key(&old_commit.to_prefixed()) {
+        let old_address = old_commit.to_prefixed();
+        if plan.migrated_parents.contains_key(&old_address) {
             return Ok(());
         }
-        if !visiting.insert(old_commit) {
+        if !plan.visiting.insert(old_commit) {
             return Err(GraphStoreError::new(
                 "legacy_graph_parent_cycle",
                 format!("legacy graph parent cycle reaches {old_commit}"),
             ));
         }
-        let bytes = self
-            .read_legacy_record_bytes("packs", old_commit)?
-            .ok_or_else(|| {
-                GraphStoreError::new(
-                    "legacy_graph_parent_missing",
-                    format!("legacy parent pack {old_commit} is absent"),
-                )
-            })?;
+        plan.packs_remaining = plan.packs_remaining.checked_sub(1).ok_or_else(|| {
+            let limit = self.legacy_pack_restore_budget.max_packs;
+            GraphStoreError::new(
+                "legacy_graph_restore_pack_budget",
+                format!("legacy restore exceeds its {limit}-pack budget at {old_commit}"),
+            )
+        })?;
+        let decoded_budget_exhausted = || {
+            let limit = self.legacy_pack_restore_budget.max_decoded_bytes;
+            GraphStoreError::new(
+                "legacy_graph_restore_byte_budget",
+                format!("legacy restore exceeds its {limit}-decoded-byte budget at {old_commit}"),
+            )
+        };
+        let bytes = match root_bytes {
+            Some(bytes) => bytes,
+            None => {
+                let limit = plan.bytes_remaining.min(MAX_DECODED_PAYLOAD);
+                self.read_legacy_record_bytes_bounded("packs", old_commit, limit)
+                    .map_err(|error| {
+                        if limit < MAX_DECODED_PAYLOAD && error.code == "cold_legacy_decoded_bound"
+                        {
+                            decoded_budget_exhausted()
+                        } else {
+                            error
+                        }
+                    })?
+                    .ok_or_else(|| {
+                        GraphStoreError::new(
+                            "legacy_graph_parent_missing",
+                            format!("legacy parent pack {old_commit} is absent"),
+                        )
+                    })?
+            }
+        };
+        plan.bytes_remaining = plan
+            .bytes_remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(decoded_budget_exhausted)?;
         if graph_pack_chunk_format(&bytes)? != LEGACY_GRAPH_CHUNK_FORMAT_VERSION {
             return Err(GraphStoreError::new(
                 "legacy_graph_parent_format_mismatch",
@@ -1441,22 +1525,57 @@ impl DiskObjectStore {
             ));
         }
         for parent in legacy_graph_pack_v1_parents(&bytes, old_commit)? {
-            self.plan_legacy_pack_migration(
-                parent,
-                depth.saturating_add(1),
-                migrated_parents,
-                visiting,
-                plans,
-            )?;
+            self.plan_legacy_pack_migration(parent, None, depth + 1, plan)?;
         }
-        let migration = migrate_legacy_graph_pack_v1(&bytes, old_commit, migrated_parents)?;
-        migrated_parents.insert(
-            migration.old_commit.to_prefixed(),
-            migration.new_pack.commit.commit_hash,
-        );
-        visiting.remove(&old_commit);
-        plans.push(migration);
+        let migration = migrate_legacy_graph_pack_v1(&bytes, old_commit, &plan.migrated_parents)?;
+        plan.migrated_parents
+            .insert(old_address, migration.new_pack.commit.commit_hash);
+        plan.visiting.remove(&old_commit);
+        plan.migrations.push(migration);
         Ok(())
+    }
+
+    fn publish_legacy_pack_restore(
+        &self,
+        mut migrations: Vec<LegacyGraphPackMigration>,
+    ) -> GraphStoreResult<LoadedColdPack> {
+        let root = migrations.pop().ok_or_else(|| {
+            GraphStoreError::new(
+                "legacy_graph_pack_plan_incomplete",
+                "legacy pack restore has no requested pack",
+            )
+        })?;
+        let _guard = self.lock_index_updates()?;
+        let mut index = self.load_index()?;
+        let publication =
+            ChunkPublicationWindow::new(Arc::clone(&self.store), "legacy-pack-restore");
+        let mut changed = false;
+        for migration in migrations.iter().chain(std::iter::once(&root)) {
+            let pack = &migration.new_pack;
+            let semantic = pack.commit.commit_hash;
+            let bytes = encode_pack_envelope(pack)?;
+            let physical = Hash::of(&bytes);
+            if decode_pack_envelope(physical, &bytes)? != *pack {
+                return Err(GraphStoreError::new(
+                    "legacy_graph_pack_readback_mismatch",
+                    format!("migrated graph pack {semantic} changed during encoding"),
+                ));
+            }
+            self.write_verified_to(&publication, physical, &bytes)?;
+            let next = IndexedPayload {
+                kind: IndexedPayloadKind::Pack,
+                physical,
+            };
+            changed |= index.payloads.insert(semantic, next) != Some(next);
+        }
+        if changed {
+            self.publish_object_index(&publication, &index, "restore legacy graph pack ancestry")?;
+        }
+        publication.finish_after_publication();
+        Ok(LoadedColdPack {
+            pack: root.new_pack,
+            migrated_from: Some(root.old_commit),
+        })
     }
 
     fn publish_legacy_object_migration(
@@ -1618,53 +1737,8 @@ impl ColdObjectStore for DiskObjectStore {
                 }))
             }
             LEGACY_GRAPH_CHUNK_FORMAT_VERSION => {
-                let mut parent_map = BTreeMap::new();
-                let mut visiting = BTreeSet::new();
-                let mut plans = Vec::new();
-                self.plan_legacy_pack_migration(
-                    commit_hash,
-                    0,
-                    &mut parent_map,
-                    &mut visiting,
-                    &mut plans,
-                )?;
-                let root_new_commit = parent_map
-                    .get(&commit_hash.to_prefixed())
-                    .copied()
-                    .ok_or_else(|| {
-                        GraphStoreError::new(
-                            "legacy_graph_pack_plan_incomplete",
-                            format!("migration plan omitted requested pack {commit_hash}"),
-                        )
-                    })?;
-                for migration in plans {
-                    self.put_pack(&migration.new_pack)?;
-                    let new_hash = migration.new_pack.commit.commit_hash;
-                    let read_back = self.get_pack(new_hash)?.ok_or_else(|| {
-                        GraphStoreError::new(
-                            "legacy_graph_pack_readback_missing",
-                            format!(
-                                "migrated graph pack {new_hash} was not readable after publication"
-                            ),
-                        )
-                    })?;
-                    if read_back != migration.new_pack {
-                        return Err(GraphStoreError::new(
-                            "legacy_graph_pack_readback_mismatch",
-                            format!("migrated graph pack {new_hash} changed during publication"),
-                        ));
-                    }
-                }
-                let pack = self.get_pack(root_new_commit)?.ok_or_else(|| {
-                    GraphStoreError::new(
-                        "legacy_graph_pack_readback_missing",
-                        format!("migrated root graph pack {root_new_commit} is absent"),
-                    )
-                })?;
-                Ok(Some(LoadedColdPack {
-                    pack,
-                    migrated_from: Some(commit_hash),
-                }))
+                let migrations = self.plan_legacy_pack_restore(commit_hash, bytes)?;
+                self.publish_legacy_pack_restore(migrations).map(Some)
             }
             version => Err(GraphStoreError::new(
                 "graph_pack_format_unsupported",
