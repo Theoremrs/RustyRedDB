@@ -33,11 +33,9 @@ use crate::graph::vector_index::VectorDesignation;
 use crate::graph_history::{
     decode_legacy_roots, GraphHistoryEntry, GraphHistoryRoot, GraphRevisionRoots,
 };
-use crate::graph_store::{
-    decode_redcore_history_root, decode_redcore_reachability_roots,
-    decode_redcore_reachability_state,
-};
+use crate::graph_store::decode_redcore_reachability_state;
 use crate::hash::Hash;
+use crate::mutation_log_pages::{self, MutationLogPages};
 use crate::object_store::{decode_object_store_reachability, ObjectStoreReachability};
 use crate::vector_payload::{vector_payload_references, VectorPropertyRef};
 use crate::versioned_graph::{
@@ -65,6 +63,8 @@ pub enum ReachabilityKind {
     HistoryLegacy,
     OperationIndex,
     OperationReceipt,
+    MutationLogIndex,
+    MutationLogPage,
     DocRoot,
     DocEntry,
     ObjectIndex,
@@ -94,6 +94,7 @@ impl ReachabilityKind {
                 | Self::HistoryIndex
                 | Self::HistoryIndexArchive
                 | Self::OperationIndex
+                | Self::MutationLogIndex
         )
     }
 }
@@ -670,6 +671,9 @@ fn walk_committed_reachable_impl(
     let mut scheduled = HashSet::from([(catalog_root, ReachabilityKind::Catalog, context)]);
     let mut reachable = BTreeSet::new();
     let mut max_depth = 0;
+    let mut mutation_pages: Option<MutationLogPages> = None;
+    let mut remaining_index_bytes = mutation_log_pages::MAX_INDEX_BYTES;
+    let mut remaining_page_bytes = 0;
 
     while let Some(pending) = queue.pop_front() {
         if visited.contains(&(pending.address, pending.kind, pending.context)) {
@@ -692,6 +696,35 @@ fn walk_committed_reachable_impl(
             ReachabilityKind::OperationReceipt => {
                 command_receipt::load_operation_bytes(store, pending.address)?
             }
+            ReachabilityKind::MutationLogIndex => {
+                let bytes = store
+                    .get_bounded(pending.address, remaining_index_bytes)?
+                    .ok_or_else(|| {
+                        GraphStoreError::new(
+                            "redcore_mutation_log_tree_invalid",
+                            "retained mutation index chunk is missing",
+                        )
+                    })?;
+                remaining_index_bytes =
+                    remaining_index_bytes
+                        .checked_sub(bytes.len())
+                        .ok_or_else(|| {
+                            GraphStoreError::new(
+                                "redcore_mutation_log_tree_invalid",
+                                "retained mutation index exceeds its byte budget",
+                            )
+                        })?;
+                bytes
+            }
+            ReachabilityKind::MutationLogPage => {
+                let bytes = mutation_log_pages::load_page_bytes(
+                    store,
+                    pending.address,
+                    remaining_page_bytes,
+                )?;
+                remaining_page_bytes -= bytes.len();
+                bytes
+            }
             _ => load_exact(store, pending.address)?,
         };
         // Payload interpretation follows the recorded revision, including
@@ -709,6 +742,31 @@ fn walk_committed_reachable_impl(
         };
         let child_context = designation_context(&child_designations)?;
         let children = match pending.kind {
+            ReachabilityKind::RedCoreState => {
+                let state = decode_redcore_reachability_state(pending.address, &bytes)?;
+                let mut children = vec![
+                    ReachabilityChild::new(state.logical_root, ReachabilityKind::LogicalProlly),
+                    ReachabilityChild::new(state.payload_root, ReachabilityKind::PayloadProlly),
+                ];
+                if let Some(root) = state.historical_root {
+                    children.push(ReachabilityChild::new(
+                        root,
+                        ReachabilityKind::HistoricalProlly,
+                    ));
+                }
+                if let Some(root) = state.history_root {
+                    children.push(ReachabilityChild::new(root, ReachabilityKind::HistoryRoot));
+                }
+                if let Some(pages) = state.mutation_pages {
+                    children.push(ReachabilityChild::new(
+                        pages.index.root,
+                        ReachabilityKind::MutationLogIndex,
+                    ));
+                    remaining_page_bytes = pages.page_bytes;
+                    mutation_pages = Some(pages);
+                }
+                TraversalChildren::Ordinary(children)
+            }
             ReachabilityKind::OperationIndex => operation_index_children(pending.address, &bytes)?,
             ReachabilityKind::OperationReceipt => {
                 command_receipt::validate_operation(pending.address, &bytes, pending.context)?;
@@ -753,6 +811,13 @@ fn walk_committed_reachable_impl(
                 }
             }
         }
+    }
+
+    if let Some(pages) = mutation_pages {
+        // The typed walk accounts for page reachability under its normal
+        // limits. Use the recovery codec to validate cross-page ordering, the
+        // parent descriptors, and the aggregate retained window before rewrite.
+        pages.verify(store)?;
     }
 
     Ok(ReachabilityReport {
@@ -856,24 +921,14 @@ fn decode_children(
         ReachabilityKind::HistoryLegacy => Ok(history_revision_children(&decode_legacy_roots(
             address, bytes,
         )?)),
-        ReachabilityKind::RedCoreState => {
-            let (logical_root, payload_root, historical_root) =
-                decode_redcore_reachability_roots(address, bytes)?;
-            let mut children = vec![
-                ReachabilityChild::new(logical_root, ReachabilityKind::LogicalProlly),
-                ReachabilityChild::new(payload_root, ReachabilityKind::PayloadProlly),
-            ];
-            if let Some(root) = historical_root {
-                children.push(ReachabilityChild::new(
-                    root,
-                    ReachabilityKind::HistoricalProlly,
-                ));
-            }
-            if let Some(root) = decode_redcore_history_root(address, bytes)? {
-                children.push(ReachabilityChild::new(root, ReachabilityKind::HistoryRoot));
-            }
-            Ok(children)
+        ReachabilityKind::MutationLogIndex => {
+            decode_prolly_children(address, bytes, ReachabilityKind::MutationLogIndex)
         }
+        ReachabilityKind::MutationLogPage => Ok(Vec::new()),
+        ReachabilityKind::RedCoreState => Err(GraphStoreError::new(
+            "reachability_internal_redcore_state",
+            "RedCore reachability state requires the owning traversal context",
+        )),
         ReachabilityKind::DocRoot => codec
             .decode_doc_root(address, bytes)
             .map(|entries| typed_children(entries, ReachabilityKind::DocEntry)),
@@ -930,15 +985,14 @@ fn committed_vector_designations(
         return Ok(Vec::new());
     };
     let state_bytes = load_exact(store, state_address)?;
-    let (logical_root, _payload_root, _historical_root, designations) =
-        decode_redcore_reachability_state(state_address, &state_bytes)?;
-    if Some(logical_root) != catalog.get(ROOT_NAME_GRAPH) {
+    let state = decode_redcore_reachability_state(state_address, &state_bytes)?;
+    if Some(state.logical_root) != catalog.get(ROOT_NAME_GRAPH) {
         return Err(GraphStoreError::new(
             "reachability_redcore_graph_root_mismatch",
             "RedCore reachability state does not match the catalog graph root",
         ));
     }
-    Ok(designations)
+    Ok(state.vector_designations)
 }
 
 /// Every committed catalog name bound to the typed decoder that interprets it.
@@ -1001,6 +1055,9 @@ fn decode_prolly_children(
     tree_kind: ReachabilityKind,
 ) -> GraphStoreResult<Vec<ReachabilityChild>> {
     let node = decode_canonical_tree_node(address, bytes)?;
+    if tree_kind == ReachabilityKind::MutationLogIndex {
+        mutation_log_pages::validate_index(&node)?;
+    }
     match node {
         StoredProllyNode::Parent(children) => Ok(children
             .into_iter()
@@ -1013,6 +1070,7 @@ fn decode_prolly_children(
                 ReachabilityKind::HistoricalProlly => ReachabilityKind::Terminal,
                 ReachabilityKind::HistoryIndex => ReachabilityKind::HistoryEntry,
                 ReachabilityKind::HistoryIndexArchive => ReachabilityKind::HistoryIndex,
+                ReachabilityKind::MutationLogIndex => ReachabilityKind::MutationLogPage,
                 _ => {
                     return Err(GraphStoreError::new(
                         "reachability_internal_prolly_type_invalid",
