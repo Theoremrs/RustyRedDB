@@ -2991,11 +2991,13 @@ impl RedCoreGraphStore {
         writer.store().native_operation_catalog()
     }
 
-    fn ensure_graph_mirror_usable(&self) -> GraphStoreResult<()> {
+    /// Check that the resident graph can serve the current facade state.
+    #[doc(hidden)]
+    pub fn ensure_graph_mirror_usable(&self) -> GraphStoreResult<()> {
         if let Some(error) = &self.operation_mirror_failure {
             return Err(GraphStoreError::new(
                 "redcore_operation_reopen_required",
-                format!("an accepted command could not update the graph mirror ({error}). Reopen before making further changes"),
+                format!("an accepted command could not update the graph mirror ({error}). Reopen to recover current graph state"),
             ));
         }
         Ok(())

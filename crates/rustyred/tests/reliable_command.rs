@@ -199,6 +199,8 @@ fn cleanup_failure_is_accepted_and_replay_returns_original_receipt() {
 #[cfg(feature = "test-fault-injection")]
 #[test]
 fn accepted_command_with_stale_mirror_requires_reopen_for_values_and_writes() {
+    use std::collections::BTreeMap;
+
     use rustyred::{GraphMutation, GraphMutationBatch};
 
     let dir = tempfile::tempdir().unwrap();
@@ -207,6 +209,8 @@ fn accepted_command_with_stale_mirror_requires_reopen_for_values_and_writes() {
     let initial = db.value().unwrap().basis().clone();
     let first = OperationId::new("producer", "baseline").unwrap();
     db.commit_command(&first, &initial, &SetValue(4)).unwrap();
+    db.put_file_node("prior-file", "prior.txt", b"accepted payload")
+        .unwrap();
     let prior_value = db.value().unwrap();
     let basis = prior_value.basis().clone();
     let prior_cursor = db.engine().sync_cursor();
@@ -217,7 +221,6 @@ fn accepted_command_with_stale_mirror_requires_reopen_for_values_and_writes() {
         ["Counter"],
         json!({"n": 9}),
     ))]);
-    let prepared = db.engine().prepare_batch(blocked.clone()).unwrap();
 
     db.engine_mut()
         .unwrap()
@@ -231,6 +234,23 @@ fn accepted_command_with_stale_mirror_requires_reopen_for_values_and_writes() {
     assert_eq!(receipt.revision, basis.revision() + 1);
     assert_eq!(receipt.result, 8u64.to_be_bytes());
     let accepted_root = db.journal_for_test().committed_root().unwrap();
+    let accepted_chunks = db.journal_for_test().chunk_count().unwrap();
+    let reopen_required = "redcore_operation_reopen_required";
+    for (operation, error) in [
+        ("stats", db.stats().unwrap_err()),
+        ("inspect", db.inspect().unwrap_err()),
+        ("verify", db.verify().unwrap_err()),
+        (
+            "query",
+            db.query("MATCH (n:Counter) RETURN n", &BTreeMap::new())
+                .unwrap_err(),
+        ),
+        ("file read", db.read_file_node("prior-file").unwrap_err()),
+        ("compaction", db.compact().unwrap_err()),
+        ("engine mutation access", db.engine_mut().unwrap_err()),
+    ] {
+        assert_eq!(error.code, reopen_required, "{operation}");
+    }
     assert_eq!(
         db.value().unwrap_err().code,
         "redcore_operation_reopen_required"
@@ -246,14 +266,6 @@ fn accepted_command_with_stale_mirror_requires_reopen_for_values_and_writes() {
     assert_eq!(
         db.mutate(blocked).unwrap_err().code,
         "redcore_operation_reopen_required"
-    );
-    assert_eq!(
-        db.engine_mut()
-            .unwrap()
-            .commit_prepared_batch(prepared)
-            .unwrap_err()
-            .code,
-        "redcore_operation_reopen_required",
     );
     assert_eq!(
         db.designate_vector("Counter", "embedding", 2)
@@ -284,6 +296,10 @@ fn accepted_command_with_stale_mirror_requires_reopen_for_values_and_writes() {
         accepted_root
     );
     assert_eq!(
+        db.journal_for_test().chunk_count().unwrap(),
+        accepted_chunks
+    );
+    assert_eq!(
         prior_value.get_node("counter").unwrap().unwrap().properties["n"],
         4
     );
@@ -306,6 +322,10 @@ fn accepted_command_with_stale_mirror_requires_reopen_for_values_and_writes() {
     );
     assert!(recovered.get_node("blocked").unwrap().is_none());
     assert!(recovered.get_node("blocked-file").unwrap().is_none());
+    assert_eq!(
+        db.read_file_node("prior-file").unwrap(),
+        b"accepted payload"
+    );
     assert!(db.lookup_operation(&later).unwrap().is_none());
 }
 

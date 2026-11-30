@@ -242,6 +242,7 @@ impl Database {
         self.path.as_deref()
     }
 
+    /// Access granted at open. Fallible writes also check current graph health.
     pub fn is_writable(&self) -> bool {
         self.writable
     }
@@ -260,6 +261,7 @@ impl Database {
                 "retained database values require the writable native .RR graph",
             )
         })?;
+        self.require_current_graph()?;
         let lease = file.store().retain_reads().map_err(Error::from_storage)?;
         let revision = self
             .graph
@@ -286,8 +288,9 @@ impl Database {
             .filter(|file| self.writable && self.graph.is_for_native_file(file))
     }
 
-    /// The engine this handle is using. Write methods on it are not available
-    /// through a shared reference. [`Self::engine_mut`] refuses a read-only open.
+    /// Access the underlying engine for diagnostics and composition. Raw
+    /// resident reads can show an older materialization after a maintenance
+    /// failure. Use the fallible facade reads for current-state results.
     pub fn engine(&self) -> &RedCoreGraphStore {
         &self.graph
     }
@@ -298,6 +301,7 @@ impl Database {
     }
 
     pub fn stats(&self) -> Result<GraphStats, Error> {
+        self.require_current_graph()?;
         self.graph.stats().map_err(Error::from_storage)
     }
 
@@ -318,9 +322,12 @@ impl Database {
 
     /// Check the recovered graph. Does not rebuild indexes and does not write.
     pub fn verify(&self) -> Result<VerifyReport, Error> {
+        self.require_current_graph()?;
         self.graph.verify().map_err(Error::from_storage)
     }
 
+    /// Resident vector designation count for diagnostics. A degraded mirror
+    /// can still reflect an earlier revision.
     pub fn vector_designation_count(&self) -> usize {
         self.graph.vector_designations().len()
     }
@@ -363,6 +370,7 @@ impl Database {
         limit: usize,
         within: Option<&[String]>,
     ) -> Result<Vec<FullTextHit>, Error> {
+        self.require_current_graph()?;
         self.graph
             .fulltext_search(label, query, limit, within)
             .map_err(Error::from_storage)
@@ -409,6 +417,7 @@ impl Database {
 
     /// Read a file payload back from the manifest on `node_id`.
     pub fn read_file_node(&self, node_id: &str) -> Result<Vec<u8>, Error> {
+        self.require_current_graph()?;
         let node = self
             .graph
             .get_node(node_id)
@@ -473,7 +482,7 @@ impl Database {
 
     fn require_writable(&self) -> Result<(), Error> {
         if self.writable {
-            Ok(())
+            self.require_current_graph()
         } else {
             Err(Error::new(
                 ErrorKind::ReadOnly,
@@ -481,6 +490,12 @@ impl Database {
                 "this database was opened read-only",
             ))
         }
+    }
+
+    pub(crate) fn require_current_graph(&self) -> Result<(), Error> {
+        self.graph
+            .ensure_graph_mirror_usable()
+            .map_err(Error::from_storage)
     }
 }
 
