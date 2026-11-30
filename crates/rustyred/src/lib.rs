@@ -13,11 +13,13 @@ mod database;
 mod error;
 mod options;
 mod query;
+mod value;
 
 pub use database::{Database, Inspection, MigrationReport};
 pub use error::{Error, ErrorBody, ErrorKind};
 pub use options::OpenOptions;
 pub use query::QueryResult;
+pub use value::{DatabaseBasis, DatabaseValue};
 
 /// Existing engine modules and primitives, without a second dependency identity.
 pub use rustyred_thg_core as engine;
