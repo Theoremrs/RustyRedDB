@@ -88,6 +88,35 @@ impl<G: GraphRead> ResolvedRelation<'_, G> {
         }
     }
 
+    pub(crate) fn retain_listed_ids(&self, ids: &mut Vec<RowId>) {
+        if ids.is_empty() {
+            return;
+        }
+        if self.graph.point_reads_match_enumeration() {
+            ids.retain(|id| self.contains_storage_id(id));
+        } else {
+            let listed = self.row_ids();
+            ids.retain(|id| listed.binary_search(id).is_ok());
+        }
+    }
+
+    /// Access-method candidates are physical graph IDs. Logical row aliases
+    /// accepted by `get` must not introduce extra rows into a scan.
+    fn contains_storage_id(&self, id: &str) -> bool {
+        match self.source {
+            RelationSource::AllNodes => self.graph.get_node(id).is_some(),
+            RelationSource::AllEdges => self.graph.get_edge(id).is_some(),
+            RelationSource::Label(label) => self
+                .graph
+                .get_node(id)
+                .is_some_and(|node| node_has_label_folded(node, label)),
+            RelationSource::EdgeType(kind) => self
+                .graph
+                .get_edge(id)
+                .is_some_and(|edge| edge.edge_type.eq_ignore_ascii_case(kind)),
+        }
+    }
+
     pub fn rows(&self) -> impl Iterator<Item = ResolvedRow> + '_ {
         self.row_ids()
             .into_iter()
@@ -1513,6 +1542,51 @@ fn require_non_empty(value: &str, field: &str) -> GraphStoreResult<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn candidate_filters_preserve_an_adapters_narrower_list_visibility() {
+        struct ListedGraph(InMemoryGraphStore);
+
+        impl GraphRead for ListedGraph {
+            fn get_node(&self, id: &str) -> Option<&NodeRecord> {
+                self.0.get_node(id)
+            }
+            fn get_edge(&self, id: &str) -> Option<&EdgeRecord> {
+                self.0.get_edge(id)
+            }
+            fn live_edge_records(&self) -> Vec<EdgeRecord> {
+                self.0.live_edge_records()
+            }
+            fn node_ids_for_label_folded(&self, _label: &str) -> Vec<String> {
+                vec!["listed".into()]
+            }
+            fn query_nodes(&self, query: crate::NodeQuery) -> Vec<NodeRecord> {
+                self.0.query_nodes(query)
+            }
+            fn neighbors(&self, query: crate::NeighborQuery) -> Vec<crate::NeighborHit> {
+                self.0.neighbors(query)
+            }
+            fn stats(&self) -> crate::graph::attribution::GraphStats {
+                self.0.stats()
+            }
+        }
+        let mut graph = InMemoryGraphStore::new();
+        for id in ["listed", "point-only"] {
+            graph
+                .upsert_node(NodeRecord::new(id, ["Item"], json!({})))
+                .unwrap();
+        }
+        let lens = RelationalLens::from_graph_with_access_methods(
+            ListedGraph(graph),
+            AccessMethodRegistry::new(),
+        )
+        .unwrap();
+        let relation = lens.relation("item").unwrap();
+        assert!(relation.get("point-only").is_some());
+        let mut candidates = vec!["listed".into(), "point-only".into()];
+        relation.retain_listed_ids(&mut candidates);
+        assert_eq!(candidates, ["listed"]);
+    }
 
     #[test]
     fn camel_labels_preserve_acronym_runs() {
