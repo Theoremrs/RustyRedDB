@@ -73,3 +73,7 @@ A namespace can store multiple uncompressed logical chunks in one immutable obje
 Entries are strictly ordered by raw logical digest. The physical pack concatenates their original bytes in that same order, without separators or padding. An entry begins at the checked sum of all preceding lengths. An empty logical chunk is valid. An empty index, duplicate digest, unsupported version, or trailing index data is invalid. Readers verify the index digest before parsing and the individual logical digest after a bounded range read.
 
 This profile admits up to 4,096 input chunks and 64 MiB per pack, including repeated inputs when enforcing the publisher's work budget. Identical duplicate inputs share one entry. The batch reader admits at most 64 chunk IDs and checks the entire requested byte budget before issuing a range request. A partial upload may leave unreferenced immutable objects. The manifest owner retains accepted objects and resolves publication separately.
+
+## Legacy cold records
+
+The cold-store importer reads historical JSON objects and graph packs. The SHA-256-qualified files contain Zstandard records. The older flat files accept raw JSON or Zstandard. The reader caps each encoded record at 65 MiB and each decoded record and decoder window at 64 MiB, matching the native journal's chunk budgets. Legacy addresses and graph commitments are checked before importing a record. The original files remain available for rollback.

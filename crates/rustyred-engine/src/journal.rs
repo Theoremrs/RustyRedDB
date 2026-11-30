@@ -29,10 +29,10 @@ const RECORD_HEADER_LEN: usize = 4 + 1 + 1 + 32 + 4 + 1;
 const RECORD_ENCODED_LEN_LEN: usize = 4;
 const RECORD_CRC_LEN: usize = 4;
 const RAW_PAYLOAD_THRESHOLD: usize = 256;
-const MAX_DECODED_PAYLOAD: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_DECODED_PAYLOAD: usize = 64 * 1024 * 1024;
 // Zstd's incompressible-frame overhead is small. This bound leaves room for it
 // while preventing a corrupt u32 length from causing an unbounded allocation.
-const MAX_ENCODED_PAYLOAD: usize = MAX_DECODED_PAYLOAD + 1024 * 1024;
+pub(crate) const MAX_ENCODED_PAYLOAD: usize = MAX_DECODED_PAYLOAD + 1024 * 1024;
 #[cfg(unix)]
 const MAX_QUIESCENT_SNAPSHOT_CHUNKS: usize = 65_536;
 // A receipt lookup reads one catalog and follows the assigned operation index.
