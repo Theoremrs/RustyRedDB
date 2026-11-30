@@ -357,8 +357,8 @@ pub use graph_store::{
 pub use graph_store::{RedisGraphKeyspace, RedisGraphStore};
 pub use hash::Hash;
 pub use history_object_store::{
-    publish_history_interval, ChunkPublishDisposition, ChunkPublishReceipt, PublishByChunkHash,
-    S3CompatibleChunkPublisher,
+    publish_history_interval, ChunkPublicationError, ChunkPublishDisposition, ChunkPublishReceipt,
+    PublishByChunkHash, S3CompatibleChunkPublisher,
 };
 pub use intern::{InternerStats, Symbol};
 pub use journal::{JournalChunkStore, JournalCommitPolicy};

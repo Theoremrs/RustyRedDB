@@ -54,3 +54,18 @@ A version 7 commit writes newly retained pages, removes expired page keys and pu
 Native files can carry an older request index in the optional `by_request` field of their history root. The history root and its Prolly index use their existing encodings. Each index key is a canonical prefixed hash. A live node-tagged entry points to a receipt with domain 19 and version 1 followed by canonical JSON. The receipt records the original fingerprint, response bytes, transaction, logical tree root, graph version and write count. The receipt carries no indexed key or canonical command identity.
 
 Standalone preserves this index when extending or restarting logical history. Compaction follows the typed index and receipt chunks even when the history containing the original graph revision has expired. The engine's mounted read API returns the original receipt through its legacy key. It has an 8 MiB index path budget and a 1 MiB response limit. Legacy receipt access observes the mounted view. Canonical commands continue to record acceptance in the `operations` catalog root.
+
+### Raw History pack index, version 1
+
+A namespace can store multiple uncompressed logical chunks in one immutable object. The manifest owner retains the SHA-256 address of a separate index. The existing content-addressed publisher stores both objects under its normal namespace prefix. Publishing an index does not advance a database revision.
+
+| Bytes | Value |
+| --- | --- |
+| 0–7 | ASCII `RRPACKI` followed by the version byte `0x01` |
+| 8–39 | Raw 32-byte SHA-256 of the complete physical pack |
+| 40–43 | Little-endian unsigned 32-bit number of unique logical chunks |
+| Next 40 bytes per entry | Raw 32-byte logical SHA-256 followed by its uncompressed length as a little-endian unsigned 64-bit integer |
+
+Entries are strictly ordered by raw logical digest. The physical pack concatenates their original bytes in that same order, without separators or padding. An entry begins at the checked sum of all preceding lengths. An empty logical chunk is valid. An empty index, duplicate digest, unsupported version, or trailing index data is invalid. Readers verify the index digest before parsing and the individual logical digest after a bounded range read.
+
+This profile admits up to 4,096 input chunks and 64 MiB per pack, including repeated inputs when enforcing the publisher's work budget. Identical duplicate inputs share one entry. The batch reader admits at most 64 chunk IDs and checks the entire requested byte budget before issuing a range request. A partial upload may leave unreferenced immutable objects. The manifest owner retains accepted objects and resolves publication separately.
