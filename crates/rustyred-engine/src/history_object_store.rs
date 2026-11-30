@@ -4,13 +4,20 @@ use crate::fold::history::{HistoryFold, HistoryInterval};
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::hash::Hash;
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
-use object_store::{Error as ObjectStoreError, ObjectStore, PutMode, PutOptions};
+use object_store::{
+    Error as ObjectStoreError, GetOptions, GetRange, GetResult, ObjectStore, PutMode, PutOptions,
+};
 use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
+
+/// Default byte budget for an individual History object read.
+pub const DEFAULT_HISTORY_READ_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChunkPublishReceipt {
@@ -106,6 +113,63 @@ impl S3CompatibleChunkPublisher {
         format!("{}/sha256/{digest}", self.prefix)
     }
 
+    /// Read a complete chunk under a caller-selected byte budget. Missing objects
+    /// return `None`. A short response, excessive length or a digest mismatch is an error.
+    pub async fn get_verified_bounded(
+        &self,
+        address: Hash,
+        max_bytes: usize,
+    ) -> GraphStoreResult<Option<Vec<u8>>> {
+        let path = self.path_for(address)?;
+        let response = match self.store.get(&path).await {
+            Ok(response) => response,
+            Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(object_store_error(error)),
+        };
+        let full = 0..response.meta.size;
+        collect_verified(response, full, address, max_bytes)
+            .await
+            .map(Some)
+    }
+
+    /// Read one raw (uncompressed) logical chunk from a physical pack. The caller
+    /// supplies the pack address, byte range and logical digest from its accepted
+    /// immutable index. The read never fetches the surrounding pack to verify a slice.
+    pub async fn get_verified_range(
+        &self,
+        pack: Hash,
+        range: Range<u64>,
+        chunk: Hash,
+        max_bytes: usize,
+    ) -> GraphStoreResult<Option<Vec<u8>>> {
+        checked_length(&range, max_bytes)?;
+        let path = self.path_for(pack)?;
+        if range.is_empty() {
+            let meta = match self.store.head(&path).await {
+                Ok(meta) => meta,
+                Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
+                Err(error) => return Err(object_store_error(error)),
+            };
+            if range.start > meta.size {
+                return Err(invalid_range());
+            }
+            require_address(chunk, &[])?;
+            return Ok(Some(Vec::new()));
+        }
+        let options = GetOptions {
+            range: Some(GetRange::Bounded(range.clone())),
+            ..Default::default()
+        };
+        let response = match self.store.get_opts(&path, options).await {
+            Ok(response) => response,
+            Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(object_store_error(error)),
+        };
+        collect_verified(response, range, chunk, max_bytes)
+            .await
+            .map(Some)
+    }
+
     fn path_for(&self, address: Hash) -> GraphStoreResult<Path> {
         Path::parse(self.key_for(address)).map_err(object_store_error)
     }
@@ -131,17 +195,14 @@ impl PublishByChunkHash for S3CompatibleChunkPublisher {
         {
             Ok(result) => (ChunkPublishDisposition::Published, result.e_tag),
             Err(ObjectStoreError::AlreadyExists { .. }) => {
-                let stored = self
-                    .store
-                    .get(&path)
-                    .await
-                    .map_err(object_store_error)?
-                    .bytes()
-                    .await
-                    .map_err(object_store_error)?;
-                require_address(address, &stored)?;
-                let metadata = self.store.head(&path).await.map_err(object_store_error)?;
-                (ChunkPublishDisposition::AlreadyPresent, metadata.e_tag)
+                let response = self.store.get(&path).await.map_err(object_store_error)?;
+                let e_tag = response.meta.e_tag.clone();
+                let expected = 0..bytes.len() as u64;
+                if response.meta.size != expected.end {
+                    return Err(invalid_range());
+                }
+                collect_verified(response, expected, address, bytes.len()).await?;
+                (ChunkPublishDisposition::AlreadyPresent, e_tag)
             }
             Err(error) => return Err(object_store_error(error)),
         };
@@ -154,14 +215,8 @@ impl PublishByChunkHash for S3CompatibleChunkPublisher {
     }
 
     async fn get_verified(&self, address: Hash) -> GraphStoreResult<Option<Vec<u8>>> {
-        let path = self.path_for(address)?;
-        let bytes = match self.store.get(&path).await {
-            Ok(result) => result.bytes().await.map_err(object_store_error)?.to_vec(),
-            Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(object_store_error(error)),
-        };
-        require_address(address, &bytes)?;
-        Ok(Some(bytes))
+        self.get_verified_bounded(address, DEFAULT_HISTORY_READ_BYTES)
+            .await
     }
 
     async fn delete_owned(&self, address: Hash) -> GraphStoreResult<bool> {
@@ -197,6 +252,60 @@ pub async fn publish_history_interval(
         receipts.push(publisher.put_if_absent(*address, &bytes).await?);
     }
     Ok(receipts)
+}
+
+fn invalid_range() -> GraphStoreError {
+    GraphStoreError::new(
+        "history_chunk_range_invalid",
+        "store response does not cover the exact chunk range",
+    )
+}
+
+fn checked_length(range: &Range<u64>, max_bytes: usize) -> GraphStoreResult<usize> {
+    let length = range
+        .end
+        .checked_sub(range.start)
+        .ok_or_else(invalid_range)?;
+    usize::try_from(length)
+        .ok()
+        .filter(|len| *len <= max_bytes)
+        .ok_or_else(|| {
+            GraphStoreError::new(
+                "history_chunk_read_limit",
+                format!("chunk requires {length} bytes, budget is {max_bytes}"),
+            )
+        })
+}
+
+async fn collect_verified(
+    response: GetResult,
+    expected: Range<u64>,
+    address: Hash,
+    max_bytes: usize,
+) -> GraphStoreResult<Vec<u8>> {
+    let length = checked_length(&expected, max_bytes)?;
+    if response.range != expected || response.meta.size < expected.end {
+        return Err(invalid_range());
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length).map_err(|_| {
+        GraphStoreError::new(
+            "history_chunk_read_limit",
+            "cannot allocate the requested chunk budget",
+        )
+    })?;
+    let mut stream = response.into_stream();
+    while let Some(part) = stream.try_next().await.map_err(object_store_error)? {
+        if part.len() > length - bytes.len() {
+            return Err(invalid_range());
+        }
+        bytes.extend_from_slice(&part);
+    }
+    if bytes.len() != length {
+        return Err(invalid_range());
+    }
+    require_address(address, &bytes)?;
+    Ok(bytes)
 }
 
 fn canonical_prefix(prefix: String) -> GraphStoreResult<String> {
@@ -248,3 +357,6 @@ fn require_address(address: Hash, bytes: &[u8]) -> GraphStoreResult<()> {
 fn object_store_error(error: impl ToString) -> GraphStoreError {
     GraphStoreError::new("history_object_store_error", error.to_string())
 }
+
+#[cfg(test)]
+mod tests;
