@@ -7,7 +7,7 @@ use rustyred_thg_core::{
     TENSOR_BLOCK_VALUE_LABEL, VALUE_LABEL,
 };
 
-fn assumptions(graph: &mut InMemoryGraphStore) -> TensorBlockAssumptionRefs {
+fn assumptions(graph: &mut impl rustyred_thg_core::GraphStore) -> TensorBlockAssumptionRefs {
     for (id, name) in [
         ("assumption:commit", "graph commit"),
         ("assumption:schema", "tensor schema"),
@@ -236,3 +236,5 @@ fn publish_fixture(
         },
     )
 }
+
+mod named_reference;
