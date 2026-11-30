@@ -25,8 +25,8 @@ use crate::fulltext_store::FullTextHit;
 use crate::fulltext_store::FullTextStore;
 use crate::graph_history::{
     append_history, load_history_root, restart_history, GraphCommitMetadata,
-    GraphCommitPublication, GraphCommitReceipt, GraphHistoryEntry, GraphRevisionRoots,
-    PinnedGraphHead, PinnedGraphHistory,
+    GraphCommitPublication, GraphCommitReceipt, GraphFeedPosition, GraphHistoryEntry,
+    GraphRevisionRoots, PinnedGraphHead, PinnedGraphHistory, RetainedGraphPage,
 };
 use crate::hash::Hash;
 use crate::hooks::{
@@ -3066,6 +3066,33 @@ impl RedCoreGraphStore {
             )
         })?;
         PinnedGraphHistory::new(self.chunk_store.get(), self.history_root, roots)
+    }
+
+    /// Read one bounded page of accepted graph history. `None` means the
+    /// cursor's ancestry is unavailable. The caller must hold a reclamation
+    /// lease while resolving chunks belonging to the captured history.
+    pub fn read_retained_graph_changes(
+        &self,
+        after: GraphFeedPosition,
+        limit: usize,
+    ) -> GraphStoreResult<Option<RetainedGraphPage>> {
+        let head = self.published_graph_descriptors()?.map_or(
+            GraphFeedPosition::GENESIS,
+            |(pack, payload_tree)| GraphFeedPosition {
+                transaction: self.last_txn_id,
+                commit: Some(pack.commit.commit_hash),
+                logical_root: Some(pack.tree.root),
+                payload_root: Some(payload_tree.root),
+            },
+        );
+        let store = self.chunk_store.get();
+        crate::graph_history::feed::read_page(
+            store.as_chunk_store(),
+            self.history_root,
+            head,
+            after,
+            limit,
+        )
     }
 
     /// Capture the current root descriptors for bounded point reads. Copies

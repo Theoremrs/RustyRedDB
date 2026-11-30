@@ -23,6 +23,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub mod article;
+pub(crate) mod feed;
+pub use feed::{
+    GraphFeedPosition, GraphRecordChange, RetainedGraphPage, RetainedGraphTransaction,
+    MAX_GRAPH_FEED_TRANSACTIONS,
+};
 
 const HISTORY_ROOT_DOMAIN: u8 = 16;
 const HISTORY_ENTRY_DOMAIN: u8 = 17;
@@ -830,6 +835,11 @@ impl PinnedGraphHead {
     /// The logical graph tree address at the captured transaction.
     pub fn logical_root(&self) -> Hash {
         self.logical_tree.root
+    }
+
+    /// The full record tree address, including metadata outside the logical graph hash.
+    pub fn payload_root(&self) -> Hash {
+        self.payload_tree.root
     }
 
     /// Read a node from the captured root using its chunk read budget.
