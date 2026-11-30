@@ -5,11 +5,11 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::access_method::{
-    AccessMethodRegistry, AccessMethodRow, ColumnId, RankingRegistry, RelationId, RowChange,
-    RowChangeKind, RowId, ScalarValue,
+    AccessMethod, AccessMethodRegistry, AccessMethodRow, ColumnId, RankingRegistry, RelationId,
+    RowChange, RowChangeKind, RowId, ScalarValue,
 };
 use crate::cold_fragments::{is_epistemic_column, HotColumnGroup};
-use crate::graph::capability::{GraphRead, GraphWrite};
+use crate::graph::capability::{matching_edge_ids, matching_node_ids, GraphRead, GraphWrite};
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::graph::in_memory::InMemoryGraphStore;
 use crate::graph::record::{EdgeRecord, NodeRecord};
@@ -88,6 +88,35 @@ impl<G: GraphRead> ResolvedRelation<'_, G> {
         }
     }
 
+    pub(crate) fn retain_listed_ids(&self, ids: &mut Vec<RowId>) {
+        if ids.is_empty() {
+            return;
+        }
+        if self.graph.point_reads_match_enumeration() {
+            ids.retain(|id| self.contains_storage_id(id));
+        } else {
+            let listed = self.row_ids();
+            ids.retain(|id| listed.binary_search(id).is_ok());
+        }
+    }
+
+    /// Access-method candidates are physical graph IDs. Logical row aliases
+    /// accepted by `get` must not introduce extra rows into a scan.
+    fn contains_storage_id(&self, id: &str) -> bool {
+        match self.source {
+            RelationSource::AllNodes => self.graph.get_node(id).is_some(),
+            RelationSource::AllEdges => self.graph.get_edge(id).is_some(),
+            RelationSource::Label(label) => self
+                .graph
+                .get_node(id)
+                .is_some_and(|node| node_has_label_folded(node, label)),
+            RelationSource::EdgeType(kind) => self
+                .graph
+                .get_edge(id)
+                .is_some_and(|edge| edge.edge_type.eq_ignore_ascii_case(kind)),
+        }
+    }
+
     pub fn rows(&self) -> impl Iterator<Item = ResolvedRow> + '_ {
         self.row_ids()
             .into_iter()
@@ -96,18 +125,8 @@ impl<G: GraphRead> ResolvedRelation<'_, G> {
 
     pub fn row_ids(&self) -> Vec<RowId> {
         let mut row_ids = match self.source {
-            RelationSource::AllNodes => self
-                .graph
-                .live_node_records()
-                .into_iter()
-                .map(|node| node.id)
-                .collect(),
-            RelationSource::AllEdges => self
-                .graph
-                .live_edge_records()
-                .into_iter()
-                .map(|edge| edge.id)
-                .collect(),
+            RelationSource::AllNodes => matching_node_ids(self.graph, |_| true),
+            RelationSource::AllEdges => matching_edge_ids(self.graph, |_| true),
             RelationSource::Label(label) => self
                 .graph
                 .node_ids_for_label_folded(label)
@@ -126,6 +145,7 @@ impl<G: GraphRead> ResolvedRelation<'_, G> {
 /// No resolved rows or property values are reachable from this type.
 pub struct RelationalLens<G: GraphRead = InMemoryGraphStore> {
     definitions: BTreeMap<RelationId, RelationDefinition>,
+    indexed_relations: Option<BTreeSet<RelationId>>,
     access_methods: AccessMethodRegistry,
     ranking_methods: RankingRegistry,
     graph: G,
@@ -187,7 +207,20 @@ impl<'g, G: GraphRead> RelationalLens<&'g G> {
 
 impl<G: GraphRead> RelationalLens<G> {
     pub fn from_graph(graph: G) -> GraphStoreResult<Self> {
-        let lens = Self::from_graph_unindexed(graph, AccessMethodRegistry::with_native_defaults());
+        Self::from_graph_with_access_methods(graph, AccessMethodRegistry::with_native_defaults())
+    }
+
+    /// Bind the complete relational schema and build indexes for the named
+    /// relations. Other relations remain readable through the planner's scan.
+    pub fn for_relations(graph: G, relations: &[String]) -> GraphStoreResult<Self> {
+        let mut lens =
+            Self::from_graph_unindexed(graph, AccessMethodRegistry::with_native_defaults());
+        lens.indexed_relations = Some(
+            relations
+                .iter()
+                .map(|name| normalize_relation_id(name))
+                .collect(),
+        );
         lens.rebuild_access_methods()?;
         Ok(lens)
     }
@@ -204,6 +237,7 @@ impl<G: GraphRead> RelationalLens<G> {
     fn from_graph_unindexed(graph: G, access_methods: AccessMethodRegistry) -> Self {
         Self {
             definitions: discover_definitions(&graph),
+            indexed_relations: None,
             access_methods,
             ranking_methods: RankingRegistry::with_native_defaults(),
             graph,
@@ -266,9 +300,30 @@ impl<G: GraphRead> RelationalLens<G> {
         (!group.is_empty()).then_some(group)
     }
 
+    fn indexes_relation(&self, normalized: &str) -> bool {
+        self.indexed_relations
+            .as_ref()
+            .is_none_or(|names| names.contains(normalized))
+    }
+
+    pub(crate) fn access_methods_for(
+        &self,
+        relation: &str,
+    ) -> impl Iterator<Item = &dyn AccessMethod> {
+        let indexed = self.indexes_relation(&normalize_relation_id(relation));
+        self.access_methods.methods().filter(move |_| indexed)
+    }
+
     fn rebuild_access_methods(&self) -> GraphStoreResult<()> {
+        if self.access_methods.methods().next().is_none() {
+            self.access_methods.mark_current(self.graph.graph_version());
+            return Ok(());
+        }
         let mut rows = Vec::new();
-        for relation in self.relations() {
+        for relation in self
+            .relations()
+            .filter(|relation| self.indexes_relation(&relation.schema.relation))
+        {
             rows.extend(relation.rows().map(|row| AccessMethodRow {
                 relation: row.relation,
                 row_id: row.id,
@@ -289,6 +344,22 @@ impl<G: GraphRead> RelationalLens<G> {
 }
 
 impl<G: GraphRead + GraphWrite> RelationalLens<G> {
+    // A row write can affect multiple label aliases. A scoped registry rebuilds
+    // its admitted relations on the next planned read.
+    fn index_row_change(&self, change: impl FnOnce() -> RowChange) -> GraphStoreResult<()> {
+        if self.indexed_relations.is_some() {
+            self.access_methods.invalidate();
+            return Ok(());
+        }
+        self.access_methods.on_write(&change())
+    }
+
+    fn finish_index_writes(&self) {
+        if self.indexed_relations.is_none() {
+            self.access_methods.mark_current(self.graph.graph_version());
+        }
+    }
+
     pub fn graph_mut(&mut self) -> RelationalGraphMut<'_, G> {
         RelationalGraphMut {
             graph: &mut self.graph,
@@ -317,7 +388,7 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
             .and_then(|relation| relation.get(&row.id));
         let existing_storage_id = existing.as_ref().map(|existing| existing.id.clone());
         if let Some(existing) = &existing {
-            self.access_methods.on_write(&RowChange {
+            self.index_row_change(|| RowChange {
                 relation: relation_id.clone(),
                 row_id: existing.id.clone(),
                 values: existing.values.clone(),
@@ -353,14 +424,14 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
                 stored_row_id
             }
         };
-        self.access_methods.on_write(&RowChange {
+        self.index_row_change(|| RowChange {
             relation: relation_id.clone(),
             row_id: stored_row_id,
             values: row.values.clone(),
             properties: row.properties.clone(),
             kind: RowChangeKind::Upsert,
         })?;
-        self.access_methods.mark_current(self.graph.graph_version());
+        self.finish_index_writes();
         Ok(())
     }
 
@@ -372,7 +443,7 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
         else {
             return Ok(false);
         };
-        self.access_methods.on_write(&RowChange {
+        self.index_row_change(|| RowChange {
             relation: relation.clone(),
             row_id: existing.id.clone(),
             values: existing.values,
@@ -518,7 +589,7 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
                 self.graph.upsert_node(node)?;
             }
             for row in &rows {
-                self.access_methods.on_write(&RowChange {
+                self.index_row_change(|| RowChange {
                     relation: from.clone(),
                     row_id: row.id.clone(),
                     values: row.values.clone(),
@@ -556,7 +627,7 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
                         ),
                     ));
                 };
-                self.access_methods.on_write(&RowChange {
+                self.index_row_change(|| RowChange {
                     relation: destination.clone(),
                     row_id: renamed.id,
                     values: renamed.values,
@@ -564,7 +635,7 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
                     kind: RowChangeKind::Upsert,
                 })?;
             }
-            self.access_methods.mark_current(self.graph.graph_version());
+            self.finish_index_writes();
             return Ok(true);
         }
         Err(GraphStoreError::new(
@@ -575,20 +646,105 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
 }
 
 fn discover_definitions(graph: &impl GraphRead) -> BTreeMap<RelationId, RelationDefinition> {
-    let nodes = graph.live_node_records();
-    let edges = graph.live_edge_records();
-    let label_relations = nodes
-        .iter()
-        .flat_map(|node| node.labels.iter())
-        .filter(|label| !is_reserved_relation_id(label))
-        .map(|label| normalize_relation_id(label))
-        .collect::<BTreeSet<_>>();
-    let edge_type_relations = edges
-        .iter()
-        .map(|edge| &edge.edge_type)
-        .filter(|edge_type| !is_reserved_relation_id(edge_type))
-        .map(|edge_type| normalize_relation_id(edge_type))
-        .collect::<BTreeSet<_>>();
+    let mut definitions = BTreeMap::from([
+        (
+            "nodes".to_string(),
+            RelationDefinition {
+                relation: "nodes".to_string(),
+                source: RelationSource::AllNodes,
+                columns: vec![
+                    column("id", true),
+                    column("label", true),
+                    column("content_hash", false),
+                ],
+            },
+        ),
+        (
+            "edges".to_string(),
+            RelationDefinition {
+                relation: "edges".to_string(),
+                source: RelationSource::AllEdges,
+                columns: vec![
+                    column("id", true),
+                    column("from_id", true),
+                    column("to_id", true),
+                    column("type", true),
+                ],
+            },
+        ),
+    ]);
+    let mut label_definitions = BTreeMap::new();
+    let mut edge_definitions = BTreeMap::new();
+    // Alias precedence follows the first appearance of each spelling.
+    let mut seen_labels = BTreeSet::new();
+    let mut labels = Vec::new();
+    let mut visit_node = |node: &NodeRecord| {
+        let columns = scalar_property_columns(&node.properties);
+        merge_definition_columns(
+            definitions.get_mut("nodes").unwrap(),
+            columns.iter().cloned(),
+        );
+        for label in node
+            .labels
+            .iter()
+            .filter(|label| !is_reserved_relation_id(label))
+        {
+            if seen_labels.insert(label.clone()) {
+                labels.push(label.clone());
+            }
+            let name = normalize_relation_id(label);
+            let definition =
+                label_definitions
+                    .entry(name.clone())
+                    .or_insert_with(|| RelationDefinition {
+                        relation: name.clone(),
+                        source: RelationSource::Label(name),
+                        columns: vec![
+                            column("id", true),
+                            column("label", true),
+                            column("content_hash", false),
+                        ],
+                    });
+            merge_definition_columns(definition, columns.iter().cloned());
+        }
+    };
+    if let Some(nodes) = graph.live_node_refs() {
+        nodes.for_each(visit_node);
+    } else {
+        graph.live_node_records().iter().for_each(&mut visit_node);
+    }
+
+    let mut visit_edge = |edge: &EdgeRecord| {
+        let columns = scalar_property_columns(&edge.properties);
+        merge_definition_columns(
+            definitions.get_mut("edges").unwrap(),
+            columns.iter().cloned(),
+        );
+        if !is_reserved_relation_id(&edge.edge_type) {
+            let name = normalize_relation_id(&edge.edge_type);
+            let definition =
+                edge_definitions
+                    .entry(name.clone())
+                    .or_insert_with(|| RelationDefinition {
+                        relation: name.clone(),
+                        source: RelationSource::EdgeType(name),
+                        columns: vec![
+                            column("id", true),
+                            column("from_id", true),
+                            column("to_id", true),
+                            column("type", true),
+                        ],
+                    });
+            merge_definition_columns(definition, columns);
+        }
+    };
+    if let Some(edges) = graph.live_edge_refs() {
+        edges.for_each(visit_edge);
+    } else {
+        graph.live_edge_records().iter().for_each(&mut visit_edge);
+    }
+    let label_relations: BTreeSet<_> = label_definitions.keys().cloned().collect();
+    let edge_type_relations: BTreeSet<_> = edge_definitions.keys().cloned().collect();
     let colliding_relations = label_relations
         .intersection(&edge_type_relations)
         .cloned()
@@ -618,123 +774,27 @@ fn discover_definitions(graph: &impl GraphRead) -> BTreeMap<RelationId, Relation
             ),
         );
     }
-    let mut definitions = BTreeMap::from([
-        (
-            "nodes".to_string(),
-            RelationDefinition {
-                relation: "nodes".to_string(),
-                source: RelationSource::AllNodes,
-                columns: vec![
-                    column("id", true),
-                    column("label", true),
-                    column("content_hash", false),
-                ],
-            },
-        ),
-        (
-            "edges".to_string(),
-            RelationDefinition {
-                relation: "edges".to_string(),
-                source: RelationSource::AllEdges,
-                columns: vec![
-                    column("id", true),
-                    column("from_id", true),
-                    column("to_id", true),
-                    column("type", true),
-                ],
-            },
-        ),
-    ]);
-    for node in &nodes {
-        let property_columns = scalar_property_columns(&node.properties);
-        if let Some(definition) = definitions.get_mut("nodes") {
-            merge_definition_columns(definition, property_columns.clone());
+    for (name, mut definition) in label_definitions {
+        if let Some(alias) = label_aliases.get(&name) {
+            definition.relation.clone_from(alias);
         }
-        for label in &node.labels {
-            if is_reserved_relation_id(label) {
-                continue;
-            }
-            let source_relation = normalize_relation_id(label);
-            let relation = label_aliases
-                .get(&source_relation)
-                .cloned()
-                .unwrap_or_else(|| source_relation.clone());
-            let definition =
-                definitions
-                    .entry(relation.clone())
-                    .or_insert_with(|| RelationDefinition {
-                        relation: relation.clone(),
-                        source: RelationSource::Label(source_relation.clone()),
-                        columns: vec![
-                            column("id", true),
-                            column("label", true),
-                            column("content_hash", false),
-                        ],
-                    });
-            merge_definition_columns(definition, property_columns.clone());
-        }
+        definitions.insert(definition.relation.clone(), definition);
     }
-    // CamelCase graph labels also expose snake_case SQL names
-    // (`DatasetVersion` → `dataset_version`) without changing the label set.
-    let snake_aliases = {
-        let mut aliases = Vec::new();
-        for node in &nodes {
-            for label in &node.labels {
-                if is_reserved_relation_id(label) {
-                    continue;
-                }
-                let source_relation = normalize_relation_id(label);
-                let primary = label_aliases
-                    .get(&source_relation)
-                    .cloned()
-                    .unwrap_or_else(|| source_relation.clone());
-                let snake = camel_label_to_snake(label);
-                if snake == primary
-                    || occupied_relations.contains(&snake)
-                    || definitions.contains_key(&snake)
-                {
-                    continue;
-                }
-                if let Some(definition) = definitions.get(&primary) {
-                    let mut alias = definition.clone();
-                    alias.relation = snake.clone();
-                    occupied_relations.insert(snake.clone());
-                    aliases.push((snake, alias));
-                }
-            }
+    for (name, mut definition) in edge_definitions {
+        if let Some(alias) = edge_type_aliases.get(&name) {
+            definition.relation.clone_from(alias);
         }
-        aliases
-    };
-    for (snake, alias) in snake_aliases {
-        definitions.entry(snake).or_insert(alias);
+        definitions.insert(definition.relation.clone(), definition);
     }
-    for edge in &edges {
-        let property_columns = scalar_property_columns(&edge.properties);
-        if let Some(definition) = definitions.get_mut("edges") {
-            merge_definition_columns(definition, property_columns.clone());
+    for label in labels {
+        let name = normalize_relation_id(&label);
+        let snake = camel_label_to_snake(&label);
+        if occupied_relations.insert(snake.clone()) {
+            let primary = label_aliases.get(&name).unwrap_or(&name);
+            let mut alias = definitions[primary].clone();
+            alias.relation = snake.clone();
+            definitions.insert(snake, alias);
         }
-        if is_reserved_relation_id(&edge.edge_type) {
-            continue;
-        }
-        let source_relation = normalize_relation_id(&edge.edge_type);
-        let relation = edge_type_aliases
-            .get(&source_relation)
-            .cloned()
-            .unwrap_or_else(|| source_relation.clone());
-        let definition =
-            definitions
-                .entry(relation.clone())
-                .or_insert_with(|| RelationDefinition {
-                    relation: relation.clone(),
-                    source: RelationSource::EdgeType(source_relation.clone()),
-                    columns: vec![
-                        column("id", true),
-                        column("from_id", true),
-                        column("to_id", true),
-                        column("type", true),
-                    ],
-                });
-        merge_definition_columns(definition, property_columns);
     }
     definitions
 }
@@ -832,7 +892,8 @@ fn scalar_property_columns(properties: &Value) -> Vec<ColumnId> {
         .into_iter()
         .flat_map(|map| map.iter())
         .filter(|(key, _)| !is_relational_metadata(key))
-        .filter_map(|(key, value)| ScalarValue::from_json(value).map(|_| key.clone()))
+        .filter(|(_, value)| value.is_string() || value.is_boolean() || value.as_f64().is_some())
+        .map(|(key, _)| key.clone())
         .collect()
 }
 
@@ -1529,6 +1590,51 @@ fn require_non_empty(value: &str, field: &str) -> GraphStoreResult<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn candidate_filters_preserve_an_adapters_narrower_list_visibility() {
+        struct ListedGraph(InMemoryGraphStore);
+
+        impl GraphRead for ListedGraph {
+            fn get_node(&self, id: &str) -> Option<&NodeRecord> {
+                self.0.get_node(id)
+            }
+            fn get_edge(&self, id: &str) -> Option<&EdgeRecord> {
+                self.0.get_edge(id)
+            }
+            fn live_edge_records(&self) -> Vec<EdgeRecord> {
+                self.0.live_edge_records()
+            }
+            fn node_ids_for_label_folded(&self, _label: &str) -> Vec<String> {
+                vec!["listed".into()]
+            }
+            fn query_nodes(&self, query: crate::NodeQuery) -> Vec<NodeRecord> {
+                self.0.query_nodes(query)
+            }
+            fn neighbors(&self, query: crate::NeighborQuery) -> Vec<crate::NeighborHit> {
+                self.0.neighbors(query)
+            }
+            fn stats(&self) -> crate::graph::attribution::GraphStats {
+                self.0.stats()
+            }
+        }
+        let mut graph = InMemoryGraphStore::new();
+        for id in ["listed", "point-only"] {
+            graph
+                .upsert_node(NodeRecord::new(id, ["Item"], json!({})))
+                .unwrap();
+        }
+        let lens = RelationalLens::from_graph_with_access_methods(
+            ListedGraph(graph),
+            AccessMethodRegistry::new(),
+        )
+        .unwrap();
+        let relation = lens.relation("item").unwrap();
+        assert!(relation.get("point-only").is_some());
+        let mut candidates = vec!["listed".into(), "point-only".into()];
+        relation.retain_listed_ids(&mut candidates);
+        assert_eq!(candidates, ["listed"]);
+    }
 
     #[test]
     fn camel_labels_preserve_acronym_runs() {

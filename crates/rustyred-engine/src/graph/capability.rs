@@ -38,8 +38,7 @@ pub trait GraphRead {
         self.get_edge(id).cloned()
     }
 
-    /// Clone every live node record. Relational lenses use this only to discover
-    /// relation definitions; row reads continue to resolve by id.
+    /// Return owned copies of all live node records.
     fn live_node_records(&self) -> Vec<NodeRecord> {
         self.query_nodes(NodeQuery::default().with_limit(usize::MAX))
     }
@@ -51,6 +50,23 @@ pub trait GraphRead {
     /// implement `GraphRead`, not silently expose an incomplete graph.
     fn live_edge_records(&self) -> Vec<EdgeRecord>;
 
+    /// True when point visibility, labels and edge types exactly describe the
+    /// storage IDs exposed by all live and relation-specific enumerations.
+    /// Adapters with narrower list permissions retain their enumeration check.
+    fn point_reads_match_enumeration(&self) -> bool {
+        false
+    }
+
+    /// Lend live records in enumeration order when the adapter holds them in memory.
+    fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        None
+    }
+
+    /// Lend live edges in the same order as `live_edge_records`.
+    fn live_edge_refs(&self) -> Option<Box<dyn Iterator<Item = &EdgeRecord> + '_>> {
+        None
+    }
+
     fn node_ids_for_label(&self, label: &str) -> Vec<String> {
         self.query_nodes(NodeQuery::label(label).with_limit(usize::MAX))
             .into_iter()
@@ -59,60 +75,38 @@ pub trait GraphRead {
     }
 
     fn edge_ids_for_type(&self, edge_type: &str) -> Vec<String> {
-        self.live_edge_records()
-            .into_iter()
-            .filter(|edge| edge.edge_type == edge_type)
-            .map(|edge| edge.id)
-            .collect()
+        matching_edge_ids(self, |edge| edge.edge_type == edge_type)
     }
 
     fn node_ids_for_label_folded(&self, label: &str) -> Vec<String> {
-        self.live_node_records()
-            .into_iter()
-            .filter(|node| {
-                node.labels
-                    .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(label))
-            })
-            .map(|node| node.id)
-            .collect()
+        matching_node_ids(self, |node| {
+            node.labels
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(label))
+        })
     }
 
     fn edge_ids_for_type_folded(&self, edge_type: &str) -> Vec<String> {
-        self.live_edge_records()
-            .into_iter()
-            .filter(|edge| edge.edge_type.eq_ignore_ascii_case(edge_type))
-            .map(|edge| edge.id)
-            .collect()
+        matching_edge_ids(self, |edge| edge.edge_type.eq_ignore_ascii_case(edge_type))
     }
 
     fn node_ids_for_property(&self, key: &str, value: &Value) -> Vec<String> {
-        self.live_node_records()
-            .into_iter()
-            .filter(|node| node.properties.get(key) == Some(value))
-            .map(|node| node.id)
-            .collect()
+        matching_node_ids(self, |node| node.properties.get(key) == Some(value))
     }
 
     fn node_ids_for_string_property_exact(&self, key: &str, raw: &str) -> Vec<String> {
-        self.live_node_records()
-            .into_iter()
-            .filter(|node| node.properties.get(key).and_then(Value::as_str) == Some(raw))
-            .map(|node| node.id)
-            .collect()
+        matching_node_ids(self, |node| {
+            node.properties.get(key).and_then(Value::as_str) == Some(raw)
+        })
     }
 
     fn node_ids_for_string_property_prefix(&self, key: &str, raw_prefix: &str) -> Vec<String> {
-        self.live_node_records()
-            .into_iter()
-            .filter(|node| {
-                node.properties
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| value.starts_with(raw_prefix))
-            })
-            .map(|node| node.id)
-            .collect()
+        matching_node_ids(self, |node| {
+            node.properties
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.starts_with(raw_prefix))
+        })
     }
 
     /// Return the graph freshness watermark without requiring callers to build
@@ -124,6 +118,44 @@ pub trait GraphRead {
     fn query_nodes(&self, query: NodeQuery) -> Vec<NodeRecord>;
     fn neighbors(&self, query: NeighborQuery) -> Vec<NeighborHit>;
     fn stats(&self) -> GraphStats;
+}
+
+pub(crate) fn matching_edge_ids(
+    graph: &(impl GraphRead + ?Sized),
+    matches: impl Fn(&EdgeRecord) -> bool,
+) -> Vec<String> {
+    if let Some(records) = graph.live_edge_refs() {
+        records
+            .filter(|record| matches(record))
+            .map(|record| record.id.clone())
+            .collect()
+    } else {
+        graph
+            .live_edge_records()
+            .into_iter()
+            .filter(matches)
+            .map(|record| record.id)
+            .collect()
+    }
+}
+
+pub(crate) fn matching_node_ids(
+    graph: &(impl GraphRead + ?Sized),
+    matches: impl Fn(&NodeRecord) -> bool,
+) -> Vec<String> {
+    if let Some(records) = graph.live_node_refs() {
+        records
+            .filter(|record| matches(record))
+            .map(|record| record.id.clone())
+            .collect()
+    } else {
+        graph
+            .live_node_records()
+            .into_iter()
+            .filter(matches)
+            .map(|record| record.id)
+            .collect()
+    }
 }
 
 impl<T> GraphRead for &T
@@ -164,6 +196,18 @@ where
 
     fn live_edge_records(&self) -> Vec<EdgeRecord> {
         T::live_edge_records(*self)
+    }
+
+    fn point_reads_match_enumeration(&self) -> bool {
+        T::point_reads_match_enumeration(*self)
+    }
+
+    fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        T::live_node_refs(*self)
+    }
+
+    fn live_edge_refs(&self) -> Option<Box<dyn Iterator<Item = &EdgeRecord> + '_>> {
+        T::live_edge_refs(*self)
     }
 
     fn node_ids_for_label(&self, label: &str) -> Vec<String> {
@@ -252,6 +296,23 @@ impl GraphRead for GraphSnapshot {
             .filter(|edge| !edge.tombstone)
             .cloned()
             .collect()
+    }
+
+    fn point_reads_match_enumeration(&self) -> bool {
+        true
+    }
+
+    fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        let now = now_ms();
+        Some(Box::new(
+            self.nodes
+                .iter()
+                .filter(move |node| snapshot_node_visible(node, false, now)),
+        ))
+    }
+
+    fn live_edge_refs(&self) -> Option<Box<dyn Iterator<Item = &EdgeRecord> + '_>> {
+        Some(Box::new(self.edges.iter().filter(|edge| !edge.tombstone)))
     }
 
     fn node_ids_for_label(&self, label: &str) -> Vec<String> {

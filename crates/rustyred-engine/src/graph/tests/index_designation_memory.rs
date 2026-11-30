@@ -156,3 +156,229 @@ fn repeated_ordered_designation_leaves_the_graph_and_transaction_unchanged() {
     assert_eq!(graph.status().graph_version, first.graph_version);
     assert_eq!(graph.ordered_designations().len(), 1);
 }
+
+#[test]
+fn relational_discovery_and_id_reads_leave_cold_payloads_borrowed() {
+    use crate::{AccessMethodRegistry, EdgeRecord, GraphRead, RelationalLens};
+
+    fn measure(payload_bytes: usize) -> (usize, usize) {
+        let mut graph = RedCoreGraphStore::memory();
+        graph
+            .upsert_node(NodeRecord::new("hot", ["Item"], json!({"score": 7})))
+            .unwrap();
+        graph
+            .upsert_node(NodeRecord::new(
+                "cold",
+                ["ArchiveEntry"],
+                json!({
+                    "body": "x".repeat(payload_bytes), "nested": ["y".repeat(payload_bytes)]
+                }),
+            ))
+            .unwrap();
+        graph
+            .upsert_edge(EdgeRecord::new(
+                "cold-edge",
+                "hot",
+                "Link",
+                "cold",
+                json!({"body": "z".repeat(payload_bytes)}),
+            ))
+            .unwrap();
+        let mut expected_nodes = Vec::new();
+        let mut expected_edges = Vec::new();
+        let owned = requested_bytes(|| {
+            expected_nodes.extend(graph.live_node_records().into_iter().map(|node| node.id));
+            expected_edges.extend(graph.live_edge_records().into_iter().map(|edge| edge.id));
+            expected_nodes.sort();
+            expected_edges.sort();
+        });
+        let borrowed = requested_bytes(|| {
+            let lens =
+                RelationalLens::from_graph_with_access_methods(&graph, AccessMethodRegistry::new())
+                    .unwrap();
+            assert_eq!(lens.relation("nodes").unwrap().row_ids(), expected_nodes);
+            assert_eq!(lens.relation("edges").unwrap().row_ids(), expected_edges);
+            let archive = lens.relation("archive_entry").unwrap();
+            assert!(archive
+                .schema
+                .columns
+                .iter()
+                .any(|column| column.name == "body"));
+            assert!(!archive
+                .schema
+                .columns
+                .iter()
+                .any(|column| column.name == "nested"));
+            assert_eq!(
+                lens.relation("item")
+                    .unwrap()
+                    .get("hot")
+                    .unwrap()
+                    .properties["score"],
+                7
+            );
+        });
+        (borrowed, owned)
+    }
+
+    let (small, _) = measure(1);
+    let (large, owned) = measure(1024 * 1024);
+    assert!(owned >= 3 * 1024 * 1024);
+    eprintln!("relational discovery, ids and hot lookup allocated {small} / {large} bytes (owned enumeration requested {owned})");
+    assert!(large.saturating_sub(small) < ALLOCATION_BUDGET);
+}
+
+#[test]
+fn indexed_relational_query_allocations_follow_matching_rows() {
+    use crate::{
+        execute_query, Predicate, Projection, QueryIr, QueryRelation, RelationalLens, ScalarValue,
+    };
+
+    fn measure(cold_rows: usize) -> usize {
+        let mut graph = InMemoryGraphStore::new();
+        graph
+            .upsert_node(NodeRecord::new(
+                "hot",
+                ["Item"],
+                json!({"owner": "mine", "kind": "hot"}),
+            ))
+            .unwrap();
+        for row in 0..cold_rows {
+            graph
+                .upsert_node(NodeRecord::new(
+                    format!("cold-{row}"),
+                    ["Item"],
+                    json!({"owner": "theirs", "kind": "cold"}),
+                ))
+                .unwrap();
+        }
+        let lens = RelationalLens::bind(&graph).unwrap();
+        let query = QueryIr {
+            relations: vec![QueryRelation {
+                alias: "i".into(),
+                relation: "item".into(),
+                predicates: vec![
+                    Predicate::Equals {
+                        column: "owner".into(),
+                        value: ScalarValue::String("mine".into()),
+                    },
+                    Predicate::Equals {
+                        column: "kind".into(),
+                        value: ScalarValue::String("hot".into()),
+                    },
+                ],
+            }],
+            projection: vec![Projection {
+                alias: "i".into(),
+                column: "id".into(),
+            }],
+            ..Default::default()
+        };
+        requested_bytes(|| {
+            let result = execute_query(&lens, query).unwrap();
+            assert_eq!(result.rows.len(), 1);
+            assert_eq!(result.rows[0].values["i.id"].as_str(), Some("hot"));
+            assert!(result.trace.used_roaring_bitmaps);
+            assert_eq!(result.trace.full_relation_scans, 0);
+            assert_eq!(result.trace.bitmap_intersections, 1);
+        })
+    }
+
+    let small = measure(16);
+    let large = measure(2048);
+    eprintln!("two-filter indexed query allocated {small} / {large} bytes");
+    assert!(large.saturating_sub(small) < ALLOCATION_BUDGET);
+}
+
+#[test]
+fn scoped_relational_index_build_visits_only_selected_row_bodies() {
+    use crate::{
+        execute_query, Predicate, Projection, QueryIr, QueryRelation, RelationalLens, ScalarValue,
+    };
+
+    fn query(relation: &str, tag: &str) -> QueryIr {
+        QueryIr {
+            relations: vec![QueryRelation {
+                alias: "r".into(),
+                relation: relation.into(),
+                predicates: vec![Predicate::Equals {
+                    column: "tag".into(),
+                    value: ScalarValue::String(tag.into()),
+                }],
+            }],
+            projection: vec![Projection {
+                alias: "r".into(),
+                column: "id".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    let measure = |size| {
+        let mut graph = InMemoryGraphStore::new();
+        graph
+            .upsert_node(NodeRecord::new("hot", ["Active"], json!({"tag":"yes"})))
+            .unwrap();
+        graph
+            .upsert_node(NodeRecord::new(
+                "cold",
+                ["ArchiveEntry"],
+                json!({"tag":"other", "body":"x".repeat(size)}),
+            ))
+            .unwrap();
+        requested_bytes(|| {
+            let lens =
+                RelationalLens::for_relations(&graph, &["Active".into(), "active".into()]).unwrap();
+            let result = execute_query(&lens, query("active", "yes")).unwrap();
+            assert_eq!(result.rows[0].values["r.id"].as_str(), Some("hot"));
+            assert_eq!(result.trace.full_relation_scans, 0);
+            assert!(lens.relation("archive_entry").is_some());
+        })
+    };
+    let small = measure(1);
+    let large = measure(3 * 1024 * 1024);
+    eprintln!("scoped index open and query allocated {small} / {large} bytes");
+    assert!(large.saturating_sub(small) < ALLOCATION_BUDGET);
+
+    let mut graph = InMemoryGraphStore::new();
+    graph
+        .upsert_node(NodeRecord::new(
+            "shared",
+            ["Active", "Archive"],
+            json!({"tag":"old"}),
+        ))
+        .unwrap();
+    let mut lens = RelationalLens::for_relations(graph, &["active".into()]).unwrap();
+    let other = execute_query(&lens, query("archive", "old")).unwrap();
+    assert_eq!(other.trace.full_relation_scans, 1);
+    assert_eq!(other.rows[0].values["r.id"].as_str(), Some("shared"));
+    {
+        let mut graph = lens.graph_mut();
+        graph
+            .upsert_node(NodeRecord::new(
+                "shared",
+                ["Active", "Archive"],
+                json!({"tag":"new"}),
+            ))
+            .unwrap();
+    }
+    assert!(execute_query(&lens, query("active", "old"))
+        .unwrap()
+        .rows
+        .is_empty());
+    let fresh = execute_query(&lens, query("active", "new")).unwrap();
+    assert_eq!(fresh.trace.full_relation_scans, 0);
+    assert_eq!(fresh.rows[0].values["r.id"].as_str(), Some("shared"));
+    let mut row = lens.relation("archive").unwrap().get("shared").unwrap();
+    row.values
+        .insert("tag".into(), ScalarValue::String("updated".into()));
+    row.properties["tag"] = json!("updated");
+    lens.upsert_row(row).unwrap();
+    let updated = execute_query(&lens, query("active", "updated")).unwrap();
+    assert_eq!(updated.trace.full_relation_scans, 0);
+    assert_eq!(updated.rows[0].values["r.id"].as_str(), Some("shared"));
+    assert!(execute_query(&lens, query("active", "new"))
+        .unwrap()
+        .rows
+        .is_empty());
+}
