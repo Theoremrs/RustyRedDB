@@ -14,6 +14,7 @@ mod command;
 mod database;
 mod error;
 mod options;
+mod path_view;
 mod query;
 mod value;
 
@@ -28,6 +29,7 @@ pub use command::{
 pub use database::{Database, Inspection, MigrationReport};
 pub use error::{Error, ErrorBody, ErrorKind};
 pub use options::OpenOptions;
+pub use path_view::{PathViewCheckpoint, MAX_PATH_VIEW_ID_BYTES, MAX_PATH_VIEW_VERTICES};
 pub use query::QueryResult;
 pub use value::{DatabaseBasis, DatabaseValue};
 
