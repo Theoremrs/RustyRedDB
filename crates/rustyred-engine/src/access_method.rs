@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -320,11 +320,35 @@ pub struct AccessMethodRow {
 
 pub type AmResult<T> = GraphStoreResult<T>;
 
+/// Owned candidate IDs from a descending text-index page.
+#[derive(Debug, Default)]
+pub struct OrderedTextPage {
+    pub rows: Vec<RowId>,
+    /// Last `(indexed key, row ID)` of a nonempty page when there may be more
+    /// candidates. A follow-up can return an empty page at the end of the index.
+    pub resume_after: Option<(String, RowId)>,
+}
+
 pub trait AccessMethod: Send + Sync {
     fn name(&self) -> &'static str;
     fn supports(&self, relation: &str, predicate: &Predicate) -> bool;
     fn cost(&self, relation: &str, predicate: &Predicate) -> Option<Cost>;
     fn scan(&self, relation: &str, predicate: &Predicate) -> AmResult<RowIdStream>;
+    /// Read at most `limit` candidates in descending `(indexed key, row ID)`
+    /// order within a half-open text-key range. `after` excludes its tuple and
+    /// higher tuples. A zero limit returns an empty page. Callers must use a
+    /// stable index version across pages when they need a consistent result.
+    /// Methods without ordered text paging return `Ok(None)`.
+    fn scan_text_page_desc(
+        &self,
+        _relation: &str,
+        _column: &str,
+        _range: Range<&str>,
+        _after: Option<&(String, RowId)>,
+        _limit: usize,
+    ) -> AmResult<Option<OrderedTextPage>> {
+        Ok(None)
+    }
     fn rebuild_from_graph_rows(&self, rows: &[AccessMethodRow]) -> AmResult<()>;
     fn on_write(&self, change: &RowChange) -> AmResult<()>;
 }
@@ -979,6 +1003,51 @@ impl AccessMethod for OrderedAccessMethod {
             stats.rows_visited += visited;
         }
         Ok(RowIdStream::new(rows, visited))
+    }
+
+    fn scan_text_page_desc(
+        &self,
+        relation: &str,
+        column: &str,
+        range: Range<&str>,
+        after: Option<&(String, RowId)>,
+        limit: usize,
+    ) -> AmResult<Option<OrderedTextPage>> {
+        let mut page = OrderedTextPage::default();
+        if limit == 0 || range.start >= range.end {
+            return Ok(Some(page));
+        }
+        let upper = match after {
+            Some((key, _)) if key.as_str() < range.start => return Ok(Some(page)),
+            Some((key, _)) if key.as_str() < range.end => Bound::Included(key.as_str()),
+            _ => Bound::Excluded(range.end),
+        };
+        let state = self.state.lock().map_err(poisoned)?;
+        let Some(index) = state.text.get(&(relation.to_string(), column.to_string())) else {
+            return Ok(Some(page));
+        };
+        'keys: for (key, row_ids) in index
+            .range::<str, _>((Bound::Included(range.start), upper))
+            .rev()
+        {
+            let row_upper = match after {
+                Some((last_key, last_id)) if last_key == key => Bound::Excluded(last_id.as_str()),
+                _ => Bound::Unbounded,
+            };
+            for row_id in row_ids.range::<str, _>((Bound::Unbounded, row_upper)).rev() {
+                page.rows.push(row_id.clone());
+                if page.rows.len() == limit {
+                    page.resume_after = Some((key.clone(), row_id.clone()));
+                    break 'keys;
+                }
+            }
+        }
+        drop(state);
+        if let Ok(mut stats) = self.stats.lock() {
+            stats.scans += 1;
+            stats.rows_visited += page.rows.len();
+        }
+        Ok(Some(page))
     }
 
     fn rebuild_from_graph_rows(&self, rows: &[AccessMethodRow]) -> AmResult<()> {
