@@ -382,3 +382,42 @@ fn scoped_relational_index_build_visits_only_selected_row_bodies() {
         .rows
         .is_empty());
 }
+
+#[test]
+fn limited_node_queries_borrow_their_candidate_ids() {
+    use crate::NodeQuery;
+
+    fn measure(unrelated: usize) -> [usize; 3] {
+        let mut graph = InMemoryGraphStore::new();
+        for index in 0..=unrelated {
+            let mut record =
+                NodeRecord::new(format!("row-{index:04}"), ["Item"], Default::default());
+            record.properties["owner"] = if index == 0 { "selected" } else { "other" }.into();
+            graph.upsert_node(record).unwrap();
+        }
+        [
+            NodeQuery::default().with_limit(1),
+            NodeQuery::label("Item").with_limit(1),
+            NodeQuery::label("Item")
+                .with_property("owner", "selected".into())
+                .with_limit(1),
+        ]
+        .map(|query| {
+            requested_bytes(|| {
+                let rows = graph.query_nodes(query);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].id, "row-0000");
+            })
+        })
+    }
+
+    let small = measure(16);
+    let large = measure(2048);
+    eprintln!("one-row queries allocated {small:?} / {large:?} bytes");
+    for (small, large) in small.into_iter().zip(large) {
+        assert!(
+            large <= small + 4096,
+            "candidate allocation grew from {small} to {large}"
+        );
+    }
+}
