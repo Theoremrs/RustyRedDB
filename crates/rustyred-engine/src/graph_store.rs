@@ -1290,6 +1290,14 @@ pub struct PreparedGraphBatch {
     base: SyncCursor,
     writer: Arc<()>,
 }
+
+fn operation_upserts_required() -> GraphStoreError {
+    GraphStoreError::new(
+        "redcore_operation_unsupported",
+        "native command publication requires a nonempty node-upsert batch",
+    )
+}
+
 impl PreparedGraphBatch {
     pub fn batch(&self) -> &GraphMutationBatch {
         &self.batch
@@ -2207,6 +2215,73 @@ impl RedCoreGraphStore {
         })
     }
 
+    /// Prepare the final node upserts for a typed operation using this writer's
+    /// current batch preparer. Previewable operations admit ordinary graph
+    /// records whose logical state is known before payload publication.
+    pub fn prepare_operation_batch(
+        &self,
+        batch: GraphMutationBatch,
+        require_previewable: bool,
+    ) -> GraphStoreResult<PreparedGraphBatch> {
+        let mut prepared = self.prepare_batch(batch)?;
+        let mutations = std::mem::take(&mut prepared.batch.mutations);
+        let mut normalized = Vec::with_capacity(mutations.len());
+        let mut positions = BTreeMap::new();
+        for mutation in mutations {
+            let GraphMutation::NodeUpsert(mut node) = mutation else {
+                return Err(operation_upserts_required());
+            };
+            Self::normalize_node_input(&mut node)?;
+            if require_previewable {
+                self.check_previewable_node(&node)?;
+            }
+            let id = node.id.clone();
+            let mutation = GraphMutation::NodeUpsert(node);
+            match positions.entry(id) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(normalized.len());
+                    normalized.push(mutation);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    if normalized[*entry.get()] != mutation {
+                        return Err(GraphStoreError::new(
+                            "command_conflicting_upserts",
+                            format!("conflicting upserts for node {}", entry.key()),
+                        ));
+                    }
+                }
+            }
+        }
+        if normalized.is_empty() {
+            return Err(operation_upserts_required());
+        }
+        prepared.batch.mutations = normalized;
+        Ok(prepared)
+    }
+
+    fn check_previewable_node(&self, node: &NodeRecord) -> GraphStoreResult<()> {
+        if node.id.starts_with("controlevent:") {
+            return Err(GraphStoreError::new(
+                "command_preview_reserved_node",
+                "previewable commands require IDs outside the generated control-event namespace",
+            ));
+        }
+        let designated = self.store.designated_vector_dimensions(node)?;
+        if designated
+            .keys()
+            .any(|key| node.properties.get(key).is_some())
+        {
+            return Err(GraphStoreError::new(
+                "command_preview_vector_unsupported",
+                "designated vector writes require transactional payload preparation",
+            ));
+        }
+        for parent in &node.parent_hashes {
+            Hash::parse_prefixed(parent)?;
+        }
+        Ok(())
+    }
+
     pub fn commit_prepared_batch(
         &mut self,
         prepared: PreparedGraphBatch,
@@ -2907,6 +2982,29 @@ impl RedCoreGraphStore {
         result: Vec<u8>,
         batch: GraphMutationBatch,
     ) -> GraphStoreResult<StoredOperation> {
+        self.commit_operation_with(key, digest, result, |store| store.prepare_batch(batch))
+    }
+
+    /// Publish a certified batch through the native operation catalog. The
+    /// writer and preparation policy are checked at publication. An accepted
+    /// retry is resolved before checking the certificate.
+    pub fn commit_prepared_operation(
+        &mut self,
+        key: Hash,
+        digest: Hash,
+        result: Vec<u8>,
+        prepared: PreparedGraphBatch,
+    ) -> GraphStoreResult<StoredOperation> {
+        self.commit_operation_with(key, digest, result, |_| Ok(prepared))
+    }
+
+    fn commit_operation_with(
+        &mut self,
+        key: Hash,
+        digest: Hash,
+        result: Vec<u8>,
+        prepare: impl FnOnce(&Self) -> GraphStoreResult<PreparedGraphBatch>,
+    ) -> GraphStoreResult<StoredOperation> {
         let accepted_catalog = self.operation_catalog()?;
         let backend = self.chunk_store.get();
         let index_root = accepted_catalog
@@ -2939,7 +3037,7 @@ impl RedCoreGraphStore {
         if result.len() > MAX_OPERATION_RESULT_BYTES {
             return Err(command_receipt::result_too_large());
         }
-        let prepared = self.prepare_batch(batch)?;
+        let prepared = prepare(self)?;
         if prepared.batch.mutations.is_empty()
             || !prepared
                 .batch
@@ -2947,10 +3045,7 @@ impl RedCoreGraphStore {
                 .iter()
                 .all(|mutation| matches!(mutation, GraphMutation::NodeUpsert(_)))
         {
-            return Err(GraphStoreError::new(
-                "redcore_operation_unsupported",
-                "native command publication requires a nonempty node-upsert batch",
-            ));
+            return Err(operation_upserts_required());
         }
 
         let mut operation = OperationPublication {
@@ -3977,10 +4072,7 @@ impl RedCoreGraphStore {
         staged_nodes: &BTreeMap<String, NodeRecord>,
         version: u64,
     ) -> GraphStoreResult<(NodeRecord, PreparedVectorProperties)> {
-        if node.id.trim().is_empty() {
-            return Err(GraphStoreError::empty_field("node.id"));
-        }
-        node.labels = normalize_labels(node.labels);
+        Self::normalize_node_input(&mut node)?;
         let mut prepared = self.store.prepare_designated_vector_properties(&mut node)?;
         let mut acquired_pins =
             VectorPayloadPinGuard::new(self.store.vector_payload_store_handle());
@@ -4005,6 +4097,14 @@ impl RedCoreGraphStore {
         node.content_hash = Some(content_hash);
         prepared.acquired_pin_receipts = acquired_pins.into_receipts();
         Ok((node, prepared))
+    }
+
+    fn normalize_node_input(node: &mut NodeRecord) -> GraphStoreResult<()> {
+        if node.id.trim().is_empty() {
+            return Err(GraphStoreError::empty_field("node.id"));
+        }
+        node.labels = normalize_labels(std::mem::take(&mut node.labels));
+        Ok(())
     }
 
     fn prepare_edge_upsert(
