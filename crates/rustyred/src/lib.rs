@@ -1,8 +1,8 @@
 //! Embedded Rusty Red.
 //!
 //! [`Database`] is the supported entry point. It creates a native `.RR` file,
-//! runs read-only Cypher, and commits typed graph mutations through the same
-//! engine Theorem uses. Lower-level modules stay available on
+//! runs read-only Cypher, and commits typed graph mutations to the native
+//! RedCore store. Lower-level modules stay available on
 //! [`rustyred_thg_core`] and [`rustyred_thg_query`] for callers that already
 //! know those types.
 //!

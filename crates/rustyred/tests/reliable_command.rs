@@ -1,7 +1,9 @@
 use rustyred::engine::hash::Hash;
+#[cfg(feature = "test-fault-injection")]
+use rustyred::CommandOutcome;
 use rustyred::{
-    CommandError, CommandOutcome, CommandTransition, Database, DatabaseValue, EmbeddedCommand,
-    Error, NodeRecord, OperationId,
+    CommandError, CommandTransition, Database, DatabaseValue, EmbeddedCommand, Error, NodeRecord,
+    OperationId,
 };
 use serde_json::json;
 
