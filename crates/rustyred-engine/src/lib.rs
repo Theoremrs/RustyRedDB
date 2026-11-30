@@ -590,9 +590,10 @@ pub use vector_batch::{
     ScopedVectorPoint, ScopedVectorQuery,
 };
 pub use vector_eval::{
-    filter_vector_candidates, vector_recall_against_exact, VectorFilterPolicy,
-    VectorIndexDefinition, VectorRecallReport, VectorSearchBackend, VectorSearchCandidate,
-    VectorSearchReceipt, VectorSearchWork,
+    filter_vector_candidates, vector_recall_against_exact, FencedVectorSearchReceipt,
+    VectorFilterPolicy, VectorIndexDefinition, VectorIndexFence, VectorRecallReport,
+    VectorSearchBackend, VectorSearchCandidate, VectorSearchCoverage, VectorSearchReceipt,
+    VectorSearchWork,
 };
 pub use vector_payload::{
     decode_legacy_vector_array, read_vector_property, write_vector_property, VectorPropertyRef,

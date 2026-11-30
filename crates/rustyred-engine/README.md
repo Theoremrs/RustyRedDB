@@ -70,3 +70,28 @@ running unit fixtures in the wrong profile.
 Large offline test suite across `src/` unit modules and `tests/` (`document_tier_acceptance`, `epistemic_acceptance`, `hook_dispatch`, `planner_multimodal_acceptance`, `prolly_incremental_commit`, `redcore_snapshot_replay_parity`, `relational_core_acceptance`, and others). Explicitly ignored or environment-gated live tests retain their separate prerequisites; source compilation does not qualify those services.
 
 Run these commands from the public RustyRedDB repository root. See [release preparation](../../docs/releasing.md) for the supported native/optional feature matrix and [storage ownership](../../docs/extraction/storage-owners.md) for the graph and physical-log boundaries.
+
+## Native vector freshness
+
+`RedCoreGraphStore::vector_search_fenced` returns the graph's accepted
+`SyncCursor` together with the live index generation and point set it searched.
+The fence belongs to the observing process. Reuse it to require the same graph
+basis and index view. The method refuses a newer requested cursor, a replaced
+generation, and a residency change at the same graph cursor.
+
+Coverage reports the designated index, the resident index when cold nodes
+exist, or a caller-admitted candidate subset. The response separately identifies
+a TurboVec shortlist followed by exact scoring of the selected candidates.
+A newer graph revision becomes visible after the resident mirror publishes it.
+A degraded mirror refuses current vector reads. Cold node readmission verifies
+the current retained payload before it enters the resident index.
+
+The Linux fixed-work test reopens two native databases in fresh processes,
+evicts the non-hot points from the live index, and compares six identical
+candidate evaluations and three ranked matches. It reports startup time, process
+read counters, RSS and p95 of 32 hot queries with the standard operating-system
+page cache.
+
+```sh
+cargo test --locked -p rustyred --test vector_freshness -- --test-threads=1 --nocapture
+```
