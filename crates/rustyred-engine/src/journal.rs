@@ -2563,14 +2563,15 @@ fn read_frame_in_extent(
     let mut crc_bytes = [0_u8; RECORD_CRC_LEN];
     read_exact_classified(reader, &mut crc_bytes)?;
     let expected_crc = u32::from_le_bytes(crc_bytes);
-    let mut crc_input = fixed.to_vec();
-    crc_input.extend_from_slice(&encoded_len_bytes);
-    crc_input.extend_from_slice(&encoded);
-    if crc32fast::hash(&crc_input) != expected_crc {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&fixed);
+    crc.update(&encoded_len_bytes);
+    crc.update(&encoded);
+    if crc.finalize() != expected_crc {
         return Err(FrameReadError::BadCrc { frame_len });
     }
     let payload =
-        decode_payload(encoding, &encoded, decoded_len).map_err(FrameReadError::Semantic)?;
+        decode_payload(encoding, encoded, decoded_len).map_err(FrameReadError::Semantic)?;
     Ok(DecodedFrame {
         kind,
         address,
@@ -2594,7 +2595,7 @@ fn encode_payload(payload: &[u8]) -> GraphStoreResult<(PayloadEncoding, Vec<u8>)
 
 fn decode_payload(
     encoding: PayloadEncoding,
-    encoded: &[u8],
+    encoded: Vec<u8>,
     decoded_len: usize,
 ) -> GraphStoreResult<Vec<u8>> {
     let payload = match encoding {
@@ -2605,10 +2606,10 @@ fn decode_payload(
                     encoded.len()
                 )));
             }
-            encoded.to_vec()
+            encoded
         }
         PayloadEncoding::Zstd => {
-            let decoder = zstd::stream::read::Decoder::new(encoded)
+            let decoder = zstd::stream::read::Decoder::new(encoded.as_slice())
                 .map_err(|error| corrupt(format!("invalid zstd payload: {error}")))?;
             let take_limit = u64::try_from(decoded_len)
                 .map_err(|_| size_overflow())?
@@ -4814,6 +4815,17 @@ mod tests {
 #[cfg(test)]
 mod bounded_frame_admission_tests {
     use super::*;
+
+    #[test]
+    fn raw_payload_reuses_the_admitted_buffer() {
+        let encoded = vec![b'x'; 64 * 1024];
+        let allocation = encoded.as_ptr();
+        let decoded_len = encoded.len();
+        let decoded = decode_payload(PayloadEncoding::Raw, encoded, decoded_len).unwrap();
+        assert_eq!(decoded.as_ptr(), allocation);
+        assert_eq!(decoded.len(), decoded_len);
+    }
+
     #[test]
     fn refuses_decoded_size_before_payload_read_or_decompression() {
         // A real compressed frame with a tiny encoded body must still be
