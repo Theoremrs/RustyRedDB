@@ -14,6 +14,14 @@ The writer claim is an `flock` on the file plus an in-process owner. A clone of 
 
 Reads are pinned to the catalog recovered at open. They are not a live view of another process's later commits.
 
+## Process-local chunk retention
+
+An in-memory store or writable native journal can retain an admitted chunk for a named owner until a caller-supplied monotonic `RetainedChunkDeadline`. Native targets use the standard monotonic clock and browser targets use `web-time`. Clones of the same store share the pins. A retained read checks the owner, the deadline and the byte limit under the storage lock. The read fails after expiry even if another root or pin still retains the chunk. Unsupported backends refuse explicitly.
+
+Each store admits up to 1,024 retained pins. Acquisition and compaction reclaim expired entries under the storage lock. At the limit, acquisition refuses without evicting active pins. Compaction preserves active pins.
+
+Owners can release their pins early. The pins end when the store is closed and are never written to disk. Ordinary pending pins, keyed publication pins and transaction claims keep their independent lifetimes. Writers continue to use those publication pins until the outcome is known. A journal with an unresolved durability barrier requires reopening before compaction.
+
 Directory deployments stay a directory: `redcore.journal` plus whatever payload files that layout already used. `Database::migrate_journal` copies a journal into a new `.RR` file and leaves the source bytes unchanged. It does not migrate unrelated historical AOF distributions.
 
 Compaction refuses a reachable set that omits the current catalog or any named root (`chunk_store_compaction_live_root_omitted`). It does not drop a root it cannot account for.
