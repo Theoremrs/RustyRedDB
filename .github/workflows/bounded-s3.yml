@@ -6,6 +6,8 @@ on:
       - "crates/rustyred-engine/src/history_object_store.rs"
       - "crates/rustyred-engine/src/history_object_store/**"
       - "crates/rustyred-engine/tests/s3_bounded_chunks.rs"
+      - "crates/rustyred-engine/tests/s3_create_outcome.rs"
+      - "scripts/s3-lost-create-reply.py"
 permissions:
   contents: read
 jobs:
@@ -42,3 +44,11 @@ jobs:
           curl --silent --show-error --fail --retry 10 --retry-connrefused "$AWS_ENDPOINT_URL_S3/minio/health/ready"
           aws --endpoint-url "$AWS_ENDPOINT_URL_S3" s3api create-bucket --bucket "$AWS_BUCKET_NAME"
           cargo test --locked -p rustyred-engine --test s3_bounded_chunks -- --ignored
+          python scripts/s3-lost-create-reply.py "$AWS_ENDPOINT_URL_S3" "$root/relay" "$root/accepted" &
+          relay_pid=$!
+          trap 'kill "$relay_pid" "$server_pid" 2>/dev/null || true; wait "$relay_pid" || true; wait "$server_pid" || true; rm -rf "$root"' EXIT
+          for _ in {1..50}; do test -s "$root/relay" && break; sleep 0.1; done
+          export RUSTYRED_S3_DROP_ACK_ENDPOINT
+          RUSTYRED_S3_DROP_ACK_ENDPOINT=$(cat "$root/relay")
+          cargo test --locked -p rustyred-engine --test s3_create_outcome -- --ignored
+          test -s "$root/accepted"

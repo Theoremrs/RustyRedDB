@@ -100,3 +100,28 @@ fn indexed_raw_pack_refuses_malformed_bytes_and_prefetch_is_bounded() {
         );
     });
 }
+
+#[test]
+fn a_conflicting_object_is_verified_before_issuing_a_receipt() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let store = Arc::new(InMemory::new());
+        let publisher = S3CompatibleChunkPublisher {
+            store: store.clone(),
+            prefix: "fault-fixture".to_owned(),
+        };
+        let bytes = b"admitted";
+        let address = Hash::of(bytes);
+        let path = publisher.path_for(address).unwrap();
+        for corrupt in ["rejected", "too long to match"] {
+            store.put(&path, corrupt.into()).await.unwrap();
+            assert!(matches!(
+                publisher.create_or_verify(address, bytes).await,
+                Err(ChunkPublicationError::Integrity(_))
+            ));
+        }
+        assert!(matches!(
+            publisher.create_or_verify(address, b"other").await,
+            Err(ChunkPublicationError::Refused(_))
+        ));
+    });
+}
