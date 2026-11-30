@@ -2347,6 +2347,10 @@ impl GraphRead for InMemoryGraphStore {
         self.live_edges_snapshot()
     }
 
+    fn point_reads_match_enumeration(&self) -> bool {
+        true
+    }
+
     fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
         let now = now_ms();
         Some(Box::new(self.nodes.values().filter(move |node| {

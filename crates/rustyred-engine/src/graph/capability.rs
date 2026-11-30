@@ -50,6 +50,13 @@ pub trait GraphRead {
     /// implement `GraphRead`, not silently expose an incomplete graph.
     fn live_edge_records(&self) -> Vec<EdgeRecord>;
 
+    /// True when point visibility, labels and edge types exactly describe the
+    /// storage IDs exposed by all live and relation-specific enumerations.
+    /// Adapters with narrower list permissions retain their enumeration check.
+    fn point_reads_match_enumeration(&self) -> bool {
+        false
+    }
+
     /// Lend live records in enumeration order when the adapter holds them in memory.
     fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
         None
@@ -191,6 +198,10 @@ where
         T::live_edge_records(*self)
     }
 
+    fn point_reads_match_enumeration(&self) -> bool {
+        T::point_reads_match_enumeration(*self)
+    }
+
     fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
         T::live_node_refs(*self)
     }
@@ -285,6 +296,10 @@ impl GraphRead for GraphSnapshot {
             .filter(|edge| !edge.tombstone)
             .cloned()
             .collect()
+    }
+
+    fn point_reads_match_enumeration(&self) -> bool {
+        true
     }
 
     fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {

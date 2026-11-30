@@ -7778,6 +7778,10 @@ impl GraphRead for RedCoreGraphStore {
         self.store.live_edges_snapshot()
     }
 
+    fn point_reads_match_enumeration(&self) -> bool {
+        self.store.point_reads_match_enumeration()
+    }
+
     fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
         self.store.live_node_refs()
     }

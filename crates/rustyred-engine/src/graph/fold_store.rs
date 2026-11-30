@@ -1036,6 +1036,10 @@ impl GraphRead for FoldGraphStore {
         self.graph_store().live_edge_records()
     }
 
+    fn point_reads_match_enumeration(&self) -> bool {
+        self.graph_store().point_reads_match_enumeration()
+    }
+
     fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
         self.graph_store().live_node_refs()
     }
