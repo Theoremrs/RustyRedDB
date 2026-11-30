@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::chunk_store::{
-    validate_catalog_root, CatalogCommitResult, ChunkPublicationWindow, ChunkStore,
-    ChunkStoreCatalog, CommitMeta, ROOT_NAME_DOCUMENTS, ROOT_NAME_GRAPH, ROOT_NAME_OBJECTS,
+    validate_catalog_root, validate_catalog_root_with_reader, CatalogCommitResult,
+    ChunkPublicationWindow, ChunkStore, ChunkStoreCatalog, CommitMeta, ROOT_NAME_DOCUMENTS,
+    ROOT_NAME_GRAPH, ROOT_NAME_OBJECTS,
 };
 use crate::file_payload::{read_file_payload, FileManifestRef};
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
@@ -311,6 +312,26 @@ enum IndexedPayloadKind {
 struct IndexedPayload {
     kind: IndexedPayloadKind,
     physical: Hash,
+}
+
+#[derive(Clone, Copy)]
+enum ColdRecordRead {
+    Ordinary,
+    Legacy,
+}
+
+impl ColdRecordRead {
+    fn get(
+        self,
+        store: &dyn ChunkStore,
+        address: Hash,
+        max_bytes: usize,
+    ) -> GraphStoreResult<Option<Arc<[u8]>>> {
+        match self {
+            Self::Ordinary => store.get(address),
+            Self::Legacy => store.get_bounded(address, max_bytes.min(MAX_DECODED_PAYLOAD)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -637,7 +658,12 @@ impl DiskObjectStore {
         let empty_graph_root = Hash::of(&empty_graph);
         let publication =
             ChunkPublicationWindow::new(Arc::clone(&self.store), "initialize-unified-object-store");
-        self.write_verified_to(&publication, empty_graph_root, &empty_graph)?;
+        let read = if self.legacy_root.is_some() {
+            ColdRecordRead::Legacy
+        } else {
+            ColdRecordRead::Ordinary
+        };
+        self.write_verified_to_with(&publication, empty_graph_root, &empty_graph, read)?;
         self.store.commit_catalog_updates(
             &BTreeMap::from([(ROOT_NAME_GRAPH.to_string(), Some(empty_graph_root))]),
             internal_commit_meta("initialize unified object store"),
@@ -680,8 +706,18 @@ impl DiskObjectStore {
         address: Hash,
         bytes: &[u8],
     ) -> GraphStoreResult<()> {
+        self.write_verified_to_with(store, address, bytes, ColdRecordRead::Ordinary)
+    }
+
+    fn write_verified_to_with(
+        &self,
+        store: &dyn ChunkStore,
+        address: Hash,
+        bytes: &[u8],
+        read: ColdRecordRead,
+    ) -> GraphStoreResult<()> {
         store.write(&[(address, bytes)])?;
-        let stored = store.get(address)?.ok_or_else(|| {
+        let stored = read.get(store, address, bytes.len())?.ok_or_else(|| {
             GraphStoreError::new(
                 "cold_object_write_missing",
                 format!("chunk store accepted {address} but cannot read it back"),
@@ -950,17 +986,23 @@ impl DiskObjectStore {
     }
 
     fn load_index(&self) -> GraphStoreResult<ObjectStoreIndex> {
+        self.load_index_with(ColdRecordRead::Ordinary)
+    }
+
+    fn load_index_with(&self, read: ColdRecordRead) -> GraphStoreResult<ObjectStoreIndex> {
         let Some(catalog_address) = self.store.read_root()? else {
             return Err(GraphStoreError::new(
                 "cold_object_catalog_missing",
                 "unified object store has no committed root catalog",
             ));
         };
-        let catalog = validate_catalog_root(self.store.as_chunk_store(), catalog_address)?;
+        let read_chunk =
+            |address| read.get(self.store.as_chunk_store(), address, MAX_DECODED_PAYLOAD);
+        let catalog = validate_catalog_root_with_reader(catalog_address, read_chunk)?;
         let Some(index_address) = catalog.get(ROOT_NAME_OBJECTS) else {
             return Ok(ObjectStoreIndex::default());
         };
-        let bytes = self.store.get(index_address)?.ok_or_else(|| {
+        let bytes = read_chunk(index_address)?.ok_or_else(|| {
             GraphStoreError::new(
                 "cold_object_index_missing",
                 format!("object index root {index_address} is absent"),
@@ -982,15 +1024,16 @@ impl DiskObjectStore {
             Arc::clone(&self.store),
             &format!("indexed-payload:{semantic}:{physical}"),
         );
-        self.write_verified_to(&publication, physical, bytes)?;
-        let mut index = self.load_index()?;
+        let read = self.read_mode_for(kind);
+        let mut index = self.load_index_with(read)?;
+        self.write_verified_to_with(&publication, physical, bytes, read)?;
         let next = IndexedPayload { kind, physical };
         if index.payloads.get(&semantic) == Some(&next) {
             publication.finish_after_publication();
             return Ok(physical);
         }
         index.payloads.insert(semantic, next);
-        self.publish_object_index(&publication, &index, message)?;
+        self.publish_object_index(&publication, &index, message, read)?;
         publication.finish_after_publication();
         Ok(physical)
     }
@@ -1000,10 +1043,11 @@ impl DiskObjectStore {
         publication: &ChunkPublicationWindow<dyn UnifiedChunkStore>,
         index: &ObjectStoreIndex,
         message: &'static str,
+        read: ColdRecordRead,
     ) -> GraphStoreResult<()> {
         let index_bytes = encode_object_store_index(index)?;
         let index_address = Hash::of(&index_bytes);
-        self.write_verified_to(publication, index_address, &index_bytes)?;
+        self.write_verified_to_with(publication, index_address, &index_bytes, read)?;
         #[cfg(test)]
         self.run_before_catalog_commit_hook()?;
         self.store.commit_catalog_updates(
@@ -1018,7 +1062,8 @@ impl DiskObjectStore {
         semantic: Hash,
         expected_kind: IndexedPayloadKind,
     ) -> GraphStoreResult<Option<(Hash, Arc<[u8]>)>> {
-        let Some(indexed) = self.load_index()?.payloads.get(&semantic).copied() else {
+        let read = self.read_mode_for(expected_kind);
+        let Some(indexed) = self.load_index_with(read)?.payloads.get(&semantic).copied() else {
             return Ok(None);
         };
         if indexed.kind != expected_kind {
@@ -1030,16 +1075,31 @@ impl DiskObjectStore {
                 ),
             ));
         }
-        let bytes = self.store.get(indexed.physical)?.ok_or_else(|| {
-            GraphStoreError::new(
-                "cold_object_payload_missing",
-                format!(
-                    "semantic address {semantic} points to missing payload {}",
-                    indexed.physical
-                ),
-            )
-        })?;
+        let bytes = read
+            .get(
+                self.store.as_chunk_store(),
+                indexed.physical,
+                MAX_DECODED_PAYLOAD,
+            )?
+            .ok_or_else(|| {
+                GraphStoreError::new(
+                    "cold_object_payload_missing",
+                    format!(
+                        "semantic address {semantic} points to missing payload {}",
+                        indexed.physical
+                    ),
+                )
+            })?;
         Ok(Some((indexed.physical, bytes)))
+    }
+
+    fn read_mode_for(&self, kind: IndexedPayloadKind) -> ColdRecordRead {
+        match kind {
+            IndexedPayloadKind::Object | IndexedPayloadKind::Pack if self.legacy_root.is_some() => {
+                ColdRecordRead::Legacy
+            }
+            _ => ColdRecordRead::Ordinary,
+        }
     }
 
     fn indexed_payload_address(
@@ -1546,7 +1606,8 @@ impl DiskObjectStore {
             )
         })?;
         let _guard = self.lock_index_updates()?;
-        let mut index = self.load_index()?;
+        let read = ColdRecordRead::Legacy;
+        let mut index = self.load_index_with(read)?;
         let publication =
             ChunkPublicationWindow::new(Arc::clone(&self.store), "legacy-pack-restore");
         let mut changed = false;
@@ -1561,7 +1622,7 @@ impl DiskObjectStore {
                     format!("migrated graph pack {semantic} changed during encoding"),
                 ));
             }
-            self.write_verified_to(&publication, physical, &bytes)?;
+            self.write_verified_to_with(&publication, physical, &bytes, read)?;
             let next = IndexedPayload {
                 kind: IndexedPayloadKind::Pack,
                 physical,
@@ -1569,7 +1630,12 @@ impl DiskObjectStore {
             changed |= index.payloads.insert(semantic, next) != Some(next);
         }
         if changed {
-            self.publish_object_index(&publication, &index, "restore legacy graph pack ancestry")?;
+            self.publish_object_index(
+                &publication,
+                &index,
+                "restore legacy graph pack ancestry",
+                read,
+            )?;
         }
         publication.finish_after_publication();
         Ok(LoadedColdPack {
@@ -3591,6 +3657,122 @@ mod unified_tests {
         assert!(store.preflight_pack_load(wrong).is_err());
         assert!(store.load_pack(wrong).is_err());
         assert_eq!(store.chunk_store().read_root()?, before);
+        Ok(())
+    }
+
+    struct LegacyRestoreReadProbe {
+        backend: Arc<dyn UnifiedChunkStore>,
+        allow_bounded: bool,
+        ordinary_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ChunkStore for LegacyRestoreReadProbe {
+        fn get(&self, address: Hash) -> GraphStoreResult<Option<Arc<[u8]>>> {
+            self.ordinary_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.backend.get(address)
+        }
+
+        fn get_bounded(
+            &self,
+            address: Hash,
+            max_bytes: usize,
+        ) -> GraphStoreResult<Option<Arc<[u8]>>> {
+            if !self.allow_bounded {
+                return Err(GraphStoreError::new(
+                    "chunk_bounded_read_unsupported",
+                    "transport probe does not expose bounded reads",
+                ));
+            }
+            self.backend.get_bounded(address, max_bytes)
+        }
+
+        fn has(&self, address: Hash) -> GraphStoreResult<bool> {
+            self.get(address).map(|bytes| bytes.is_some())
+        }
+
+        fn missing(&self, addresses: &[Hash]) -> GraphStoreResult<Vec<Hash>> {
+            self.backend.missing(addresses)
+        }
+
+        fn write(&self, chunks: &[(Hash, &[u8])]) -> GraphStoreResult<()> {
+            self.backend.write(chunks)
+        }
+
+        fn commit(&self, root: Hash, meta: CommitMeta) -> GraphStoreResult<Hash> {
+            self.backend.commit(root, meta)
+        }
+
+        fn read_root(&self) -> GraphStoreResult<Option<Hash>> {
+            self.backend.read_root()
+        }
+    }
+
+    impl ChunkStoreCatalog for LegacyRestoreReadProbe {
+        fn commit_catalog_updates(
+            &self,
+            updates: &BTreeMap<String, Option<Hash>>,
+            meta: CommitMeta,
+        ) -> GraphStoreResult<CatalogCommitResult> {
+            self.backend.commit_catalog_updates(updates, meta)
+        }
+    }
+
+    #[test]
+    fn legacy_pack_restore_limits_transport_reads_before_local_admission() -> GraphStoreResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let native = DiskObjectStore::open(directory.path())?;
+        let old = Hash::parse_prefixed(
+            "sha256:2e8e8fc9604ec441706df97823b49512148d8990b2fe9cd36d54996cbb18eac3",
+        )?;
+        let fixture = include_bytes!("../tests/fixtures/legacy_graph_v1_nonempty.json");
+        let path = native.hash_path("packs", old, "json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, compress_cold_bytes(fixture)?).unwrap();
+        let initial_root = native.chunk_store().read_root()?;
+
+        let unsupported = Arc::new(LegacyRestoreReadProbe {
+            backend: native.chunk_store(),
+            allow_bounded: false,
+            ordinary_reads: AtomicUsize::new(0),
+        });
+        let mounted = DiskObjectStore::from_chunk_store_with_legacy_root(
+            unsupported.clone(),
+            directory.path(),
+        )?;
+        assert_eq!(
+            mounted.preflight_pack_load(old).unwrap_err().code,
+            "chunk_bounded_read_unsupported",
+        );
+        assert_eq!(
+            mounted.load_pack(old).unwrap_err().code,
+            "chunk_bounded_read_unsupported",
+        );
+        assert_eq!(unsupported.ordinary_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(native.chunk_store().read_root()?, initial_root);
+
+        let ordinary = DiskObjectStore::from_chunk_store(unsupported.clone())?;
+        assert!(ordinary.get_pack(old)?.is_none());
+        assert!(unsupported.ordinary_reads.load(Ordering::Relaxed) > 0);
+
+        let bounded = Arc::new(LegacyRestoreReadProbe {
+            backend: native.chunk_store(),
+            allow_bounded: true,
+            ordinary_reads: AtomicUsize::new(0),
+        });
+        let mounted =
+            DiskObjectStore::from_chunk_store_with_legacy_root(bounded.clone(), directory.path())?;
+        assert!(mounted.preflight_pack_load(old)?);
+        assert_eq!(native.chunk_store().read_root()?, initial_root);
+        let restored = mounted.load_pack(old)?.expect("the original fixture");
+        assert_eq!(restored.migrated_from, Some(old));
+        let current = restored.pack.commit.commit_hash;
+        assert_ne!(native.chunk_store().read_root()?, initial_root);
+        assert!(mounted.preflight_pack_load(current)?);
+        assert_eq!(mounted.get_pack(current)?, Some(restored.pack));
+        assert_eq!(bounded.ordinary_reads.load(Ordering::Relaxed), 0);
         Ok(())
     }
 
