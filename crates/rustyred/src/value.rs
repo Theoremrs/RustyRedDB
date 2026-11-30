@@ -168,11 +168,19 @@ impl DatabaseValue {
     /// Read one node. An absent or deleted node returns `None`. The node's
     /// stored expiration is visible until a deletion is committed.
     pub fn get_node(&self, id: &str) -> Result<Option<NodeRecord>, Error> {
+        self.get_node_with_byte_limit(id, Self::POINT_READ_BYTE_LIMIT)
+    }
+
+    pub(crate) fn get_node_with_byte_limit(
+        &self,
+        id: &str,
+        byte_limit: usize,
+    ) -> Result<Option<NodeRecord>, Error> {
         let Some(revision) = &self.inner.revision else {
             return Ok(None);
         };
         revision
-            .get_node(id)
+            .get_node_with_byte_limit(id, byte_limit)
             .map(|node| node.filter(|node| !node.tombstone))
             .map_err(Error::from_storage)
     }
