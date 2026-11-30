@@ -165,7 +165,7 @@ jobs:
         run: test "${#REVIEWED_SHA}" = 40 && [[ "$REVIEWED_SHA" =~ ^[0-9a-f]+$ ]]
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.reviewed_sha || '' }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.reviewed_sha || github.event.pull_request.head.sha || '' }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.96.1
         with:
@@ -174,6 +174,10 @@ jobs:
         run: cargo test --locked -p rustyred-wasm
       - name: Database over a caller's chunk store
         run: cargo test --locked -p rustyred --test chunk_store_database
+      - name: Check and produce a retained canonical snapshot
+        run: |
+          cargo test --locked -p rustyred-engine --test portable_snapshot
+          cargo run --locked -p rustyred-wasm --example canonical_snapshot_fixture -- "$RUNNER_TEMP/canonical-snapshot.RR"
       - name: Clippy (browser binding, wasm32)
         run: cargo clippy --locked -p rustyred-wasm --target wasm32-unknown-unknown
       # The version rustyred-log pins for its OPFS handle: the generated glue
@@ -188,6 +192,8 @@ jobs:
         run: npm run build
       - name: Browser oracle (Chromium, OPFS, three pages)
         working-directory: crates/rustyred-wasm/npm
+        env:
+          RUSTYRED_CANONICAL_FIXTURE: ${{ runner.temp }}/canonical-snapshot.RR
         run: |
           npm install --no-save playwright@1.56.1
           npx playwright install --with-deps chromium

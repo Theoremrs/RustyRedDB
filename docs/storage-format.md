@@ -14,6 +14,17 @@ The writer claim is an `flock` on the file plus an in-process owner. A clone of 
 
 Reads are pinned to the catalog recovered at open. They are not a live view of another process's later commits.
 
+`RustyRed::open_portable_graph_snapshot` reads a complete canonical `.RR` from
+an already selected, retained `LogFile`. It verifies the same identity block,
+strict physical journal and root catalogs as the native point reader. Opening
+is bounded by the source length and frame count, and each encoded frame must
+fit inside the physical extent before allocation. Decoded frame, index, state
+and point limits still apply. The cold scan reads the admitted journal and may
+re-read catalog chunks during verification. A retained point read uses the
+verified index and has its own cumulative chunk-byte limit. The caller owns
+generation selection and must exclude mutation and reclamation for the
+lifetime of the point reader.
+
 Directory deployments stay a directory: `redcore.journal` plus whatever payload files that layout already used. `Database::migrate_journal` copies a journal into a new `.RR` file and leaves the source bytes unchanged. It does not migrate unrelated historical AOF distributions.
 
 Compaction refuses a reachable set that omits the current catalog or any named root (`chunk_store_compaction_live_root_omitted`). It does not drop a root it cannot account for.

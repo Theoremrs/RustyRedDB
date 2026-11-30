@@ -21,6 +21,7 @@ serde_json = "1.0"
 # same call table without a JavaScript host. The version is the one
 # rustyred-log pins for its OPFS handle; two versions would not link.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+theorem-oplog = { package = "rustyred-log", path = "../rustyred-log", features = ["browser-opfs"] }
 wasm-bindgen = "=0.2.127"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

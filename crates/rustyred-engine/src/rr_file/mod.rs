@@ -60,6 +60,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use theorem_oplog::LogFile;
 use theorem_surface_contracts::desktop::{DatabaseId, DeviceId, RrAccess, RrOwnership};
 
 use crate::chunk_store::{validate_catalog_root, ChunkStore, CommittedRoot, RootCatalog};
@@ -67,7 +68,28 @@ use crate::chunk_store::{validate_catalog_root, ChunkStore, CommittedRoot, RootC
 use crate::file_lock::FileExt;
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::graph_history::PinnedGraphHead;
-use crate::journal::{JournalChunkStore, JournalCommitPolicy, SyncStrategy, SystemSync};
+use crate::journal::{
+    JournalChunkStore, JournalCommitPolicy, PortableJournal, SyncStrategy, SystemSync,
+};
+
+/// Admission limits for a retained portable `.RR` snapshot.
+pub struct PortableSnapshotLimits {
+    /// Maximum physical length, including the identity block.
+    pub source_bytes: u64,
+    /// Maximum frames in the source. The reader also has a fixed index ceiling.
+    pub frames: usize,
+    /// Maximum encoded and decoded bytes of each opened state descriptor.
+    pub state_bytes: usize,
+    /// Maximum cumulative chunk bytes for an individual graph point read.
+    pub point_bytes: usize,
+}
+
+/// The database and physical basis of a point-readable portable snapshot.
+pub struct PortableGraphSnapshot {
+    pub database: DatabaseId,
+    pub committed: Option<CommittedRoot>,
+    pub graph: Option<PinnedGraphHead>,
+}
 
 /// One open `.RR` database.
 ///
@@ -296,6 +318,65 @@ impl RustyRed {
                 "native cold database values require Unix file locks",
             ))
         }
+    }
+
+    /// Read a complete, already selected `.RR` generation through its owned log handle.
+    ///
+    /// The caller must provide a handle that excludes mutation and reclamation
+    /// for the returned graph's lifetime. An immutable export or an exclusive
+    /// access handle to the selected generation meets this contract. This
+    /// constructor does not discover a file, repair a tail, or write to the log.
+    pub fn open_portable_graph_snapshot(
+        mut source: Box<dyn LogFile>,
+        limits: PortableSnapshotLimits,
+    ) -> GraphStoreResult<PortableGraphSnapshot> {
+        let length = source.len().map_err(|error| {
+            GraphStoreError::new("rr_open_io", format!("stat retained snapshot: {error}"))
+        })?;
+        if length > limits.source_bytes {
+            return Err(GraphStoreError::new(
+                "rr_snapshot_source_limit",
+                format!(
+                    "snapshot holds {length} bytes, budget is {}",
+                    limits.source_bytes
+                ),
+            ));
+        }
+        let mut block = [0_u8; RR_HEADER_LEN as usize];
+        let header_len = length.min(RR_HEADER_LEN) as usize;
+        if header_len != 0 {
+            source
+                .read_exact_at(0, &mut block[..header_len])
+                .map_err(|error| {
+                    GraphStoreError::new(
+                        "rr_open_io",
+                        format!("read retained snapshot header: {error}"),
+                    )
+                })?;
+        }
+        let header = RrHeader::decode(&block[..header_len])?;
+        if !header.writable_by_this_build() {
+            return Err(GraphStoreError::new(
+                "rr_capability_unsupported",
+                format!(
+                    "snapshot reader does not support capability {}",
+                    header.capability_version()
+                ),
+            ));
+        }
+        let (store, committed) =
+            PortableJournal::open(source, length, RR_HEADER_LEN, limits.frames)?;
+        let graph = crate::graph_store::pin_graph_snapshot(
+            Arc::new(store),
+            committed.as_ref().map(|head| head.root),
+            limits.state_bytes,
+            limits.point_bytes,
+        )?;
+        Ok(PortableGraphSnapshot {
+            database: header.database().clone(),
+            committed,
+            graph,
+        })
     }
 
     /// This database's identity. Lives in the file, so it survives copy, move

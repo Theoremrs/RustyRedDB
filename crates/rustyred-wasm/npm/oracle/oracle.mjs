@@ -8,6 +8,7 @@ import { dirname, extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { chromium } from 'playwright'
+import { verifyCanonicalSnapshot } from './canonical.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const TYPES = { '.js': 'text/javascript', '.wasm': 'application/wasm', '.html': 'text/html' }
@@ -49,6 +50,9 @@ const load = async () => {
 
 try {
   await load()
+  if (process.env.RUSTYRED_CANONICAL_FIXTURE) {
+    await verifyCanonicalSnapshot(page, process.env.RUSTYRED_CANONICAL_FIXTURE, check)
+  }
   await page.evaluate(() => window.rr.remove('oracle'))
 
   const fixture = JSON.parse(await readFile(new URL(
