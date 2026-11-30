@@ -2,13 +2,19 @@
 
 use std::{error, fmt, io};
 
-use rustyred_thg_core::{graph_store::StoredOperation, hash::Hash};
+use rustyred_thg_core::{
+    graph_store::{StoredOperation, MAX_OPERATION_RESULT_BYTES},
+    hash::Hash,
+};
 use serde::Serialize;
 
 use crate::{
     Database, DatabaseBasis, DatabaseValue, Error, ErrorKind, GraphMutation, GraphMutationBatch,
     NodeRecord,
 };
+
+mod preview;
+pub use preview::{CommandCandidate, PreparedCommand};
 
 const MAX_NAME_BYTES: usize = 256;
 
@@ -90,6 +96,13 @@ pub trait EmbeddedCommand {
     /// Evaluate the candidate state without network, clock or other effects.
     fn evaluate(&self, value: &DatabaseValue, id: &OperationId)
         -> Result<CommandTransition, Error>;
+
+    /// Validate domain invariants against the complete normalized proposal
+    /// after the graph preparer adds its mutations. Use the candidate and
+    /// explicit invocation inputs.
+    fn validate_candidate(&self, _candidate: &CommandCandidate<'_>) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// One embedded graph transaction. Store external work as an intent record in
@@ -120,24 +133,35 @@ impl io::Write for RemainingBytes {
 
 impl CommandTransition {
     fn into_batch(self) -> Result<(GraphMutationBatch, Vec<u8>), Error> {
-        if !(1..=128).contains(&self.upserts.len()) {
+        validate_upsert_size(&self.upserts)?;
+        if self.result.len() > MAX_OPERATION_RESULT_BYTES {
             return Err(Error::new(
                 ErrorKind::Storage,
-                "command_batch_size",
-                "embedded commands require 1 to 128 node upserts",
+                "redcore_operation_result_too_large",
+                format!("command result exceeds {MAX_OPERATION_RESULT_BYTES} bytes"),
             ));
         }
-        serde_json::to_writer(RemainingBytes(1024 * 1024), &self.upserts).map_err(|err| {
-            Error::new(
-                ErrorKind::Storage,
-                "command_batch_size",
-                format!("could not encode the node upserts within one MiB: {err}"),
-            )
-        })?;
         let batch =
             GraphMutationBatch::new(self.upserts.into_iter().map(GraphMutation::NodeUpsert));
         Ok((batch, self.result))
     }
+}
+
+fn validate_upsert_size(upserts: &[impl Serialize]) -> Result<(), Error> {
+    if !(1..=128).contains(&upserts.len()) {
+        return Err(Error::new(
+            ErrorKind::Storage,
+            "command_batch_size",
+            "embedded commands require 1 to 128 node upserts",
+        ));
+    }
+    serde_json::to_writer(RemainingBytes(1024 * 1024), upserts).map_err(|err| {
+        Error::new(
+            ErrorKind::Storage,
+            "command_batch_size",
+            format!("could not encode the node upserts within one MiB: {err}"),
+        )
+    })
 }
 
 /// The storage barrier required and satisfied by an accepted command.
@@ -234,6 +258,7 @@ impl CommandError {
             "redcore_operation_conflict"
                 | "chunk_store_catalog_precondition_failed"
                 | "stale_write_base"
+                | "invalid_batch_preparation"
         ) {
             Self::Conflict(error)
         } else {
@@ -345,51 +370,14 @@ impl Database {
                 ],
             ),
         };
-        if let Some(stored) = self
-            .engine()
-            .lookup_committed_operation(key)
-            .map_err(|e| CommandError::OutcomeUnknown(Error::from_storage(e)))?
-        {
-            if stored.request_digest != digest {
-                return Err(CommandError::Conflict(Error::new(
-                    ErrorKind::Storage,
-                    "redcore_operation_conflict",
-                    "operation already accepted a different request",
-                )));
-            }
-            return Ok(CommandOutcome::Committed(CommandReceipt::from_stored(
-                db, id, stored,
-            )));
+        if let Some(receipt) = self.resolve_command_retry(db, id, key, digest)? {
+            return Ok(CommandOutcome::Committed(receipt));
         }
-
-        let value = self.value().map_err(CommandError::Rejected)?;
-        if expected.is_some_and(|basis| value.basis() != basis) {
-            return Err(CommandError::Conflict(Error::new(
-                ErrorKind::Storage,
-                "command_basis_conflict",
-                "the expected database basis differs from the current writer",
-            )));
-        }
-        let transition = command
-            .evaluate(&value, id)
-            .map_err(CommandError::Rejected)?;
+        let value = self.current_command_value(expected)?;
+        let transition = self.evaluate_and_prepare(id, &value, command, false)?;
         let database_id = value.basis().database_id().to_owned();
         drop(value);
-        let (mutations, result) = transition.into_batch().map_err(CommandError::Rejected)?;
-        let mut stored = self
-            .engine_mut()
-            .map_err(CommandError::Rejected)?
-            .commit_operation(key, digest, result, mutations)
-            .map_err(CommandError::publication)?;
-        let maintenance = stored.maintenance_failure.take();
-        let receipt = CommandReceipt::from_stored(&database_id, id, stored);
-        Ok(match maintenance {
-            Some(error) => CommandOutcome::CommittedWithMaintenanceFailure {
-                receipt,
-                cause: Error::from_storage(error),
-            },
-            None => CommandOutcome::Committed(receipt),
-        })
+        self.publish_prepared_operation(&database_id, id, key, digest, transition)
     }
 }
 

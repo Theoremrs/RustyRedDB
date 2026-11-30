@@ -22,8 +22,8 @@ pub use changefeed::{
     GraphRecordChange, MAX_CHANGE_FEED_TRANSACTIONS,
 };
 pub use command::{
-    CommandDurability, CommandError, CommandOutcome, CommandReceipt, CommandTransition,
-    EmbeddedCommand, OperationId,
+    CommandCandidate, CommandDurability, CommandError, CommandOutcome, CommandReceipt,
+    CommandTransition, EmbeddedCommand, OperationId, PreparedCommand,
 };
 pub use database::{Database, Inspection, MigrationReport};
 pub use error::{Error, ErrorBody, ErrorKind};
