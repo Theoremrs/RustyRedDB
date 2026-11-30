@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use rustyred_thg_core::graph_history::PinnedGraphHead;
+use rustyred_thg_core::graph_history::{GraphFeedPosition, PinnedGraphHead};
 use rustyred_thg_core::hash::Hash;
 use rustyred_thg_core::journal::JournalReadLease;
 use rustyred_thg_core::rr_file::{RustyRed, RR_MAX_DATABASE_ID_LEN};
@@ -50,6 +50,16 @@ impl DatabaseBasis {
     /// The graph payload format used to decode point reads at this basis.
     pub fn record_codec_version(&self) -> u8 {
         self.record_codec_version
+    }
+
+    pub(crate) fn at_feed_position(&self, position: GraphFeedPosition) -> Self {
+        Self {
+            database_id: self.database_id.clone(),
+            revision: position.transaction,
+            commit: position.commit,
+            logical_root: position.logical_root,
+            record_codec_version: self.record_codec_version,
+        }
     }
 }
 
@@ -146,6 +156,13 @@ impl DatabaseValue {
     /// The database and revision identity of every read on this handle.
     pub fn basis(&self) -> &DatabaseBasis {
         &self.inner.basis
+    }
+
+    pub(crate) fn payload_root(&self) -> Option<Hash> {
+        self.inner
+            .revision
+            .as_ref()
+            .map(PinnedGraphHead::payload_root)
     }
 
     /// Read one node. An absent or deleted node returns `None`. The node's

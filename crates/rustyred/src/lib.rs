@@ -9,6 +9,7 @@
 //! Opening a database does not create a project, choose an embedding model,
 //! or contact the network. Vector values are whatever the caller stores.
 
+mod changefeed;
 mod command;
 mod database;
 mod error;
@@ -16,6 +17,10 @@ mod options;
 mod query;
 mod value;
 
+pub use changefeed::{
+    ChangeCursor, ChangeFeedPage, ChangeRetention, ChangeSnapshot, CommittedChange,
+    GraphRecordChange, MAX_CHANGE_FEED_TRANSACTIONS,
+};
 pub use command::{
     CommandDurability, CommandError, CommandOutcome, CommandReceipt, CommandTransition,
     EmbeddedCommand, OperationId,

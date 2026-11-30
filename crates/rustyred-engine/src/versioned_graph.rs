@@ -266,9 +266,27 @@ impl<'a, S: ChunkStore + ?Sized> ProllyReader<'a, S> {
         }
     }
 
+    pub(crate) fn bounded(store: &'a S, byte_limit: usize) -> Self {
+        let mut reader = Self::new(store);
+        reader.byte_limit = Some(byte_limit);
+        reader
+    }
+
     fn remaining_bytes(&self) -> Option<usize> {
         self.byte_limit
             .map(|limit| limit.saturating_sub(self.metrics.bytes_fetched))
+    }
+
+    pub(crate) fn fetch_chunk(&mut self, address: Hash) -> GraphStoreResult<Option<Arc<[u8]>>> {
+        let bytes = read_graph_chunk(self.store, address, self.remaining_bytes())?;
+        if let Some(bytes) = &bytes {
+            self.metrics.bytes_fetched = checked_reader_metric_add(
+                self.metrics.bytes_fetched,
+                bytes.len(),
+                "Prolly reader fetched-byte count",
+            )?;
+        }
+        Ok(bytes)
     }
 
     pub fn read(&mut self, address: Hash) -> GraphStoreResult<Arc<StoredProllyNode>> {
@@ -287,23 +305,17 @@ impl<'a, S: ChunkStore + ?Sized> ProllyReader<'a, S> {
             1,
             "Prolly reader store-fetch count",
         )?;
-        let bytes =
-            read_graph_chunk(self.store, address, self.remaining_bytes())?.ok_or_else(|| {
-                GraphStoreError::new(
-                    "graph_tree_chunk_missing",
-                    format!("Prolly tree chunk {address} is missing"),
-                )
-            })?;
+        let bytes = self.fetch_chunk(address)?.ok_or_else(|| {
+            GraphStoreError::new(
+                "graph_tree_chunk_missing",
+                format!("Prolly tree chunk {address} is missing"),
+            )
+        })?;
         let decoded = decode_canonical_tree_node(address, &bytes)?;
         if let Some(validate) = self.validate_node {
             validate(&decoded)?;
         }
         let node = Arc::new(decoded);
-        self.metrics.bytes_fetched = checked_reader_metric_add(
-            self.metrics.bytes_fetched,
-            bytes.len(),
-            "Prolly reader fetched-byte count",
-        )?;
         self.metrics.nodes_decoded = checked_reader_metric_add(
             self.metrics.nodes_decoded,
             1,
@@ -3820,7 +3832,7 @@ pub fn graph_tree_range(
     )
 }
 
-fn graph_tree_range_with_reader(
+pub(crate) fn graph_tree_range_with_reader(
     reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
     tree: &GraphProllyTree,
     start: Option<&str>,
@@ -3934,7 +3946,7 @@ pub fn graph_tree_entry(
     graph_tree_entry_with_reader(&mut ProllyReader::new(store), tree, key)
 }
 
-fn graph_tree_entry_with_reader(
+pub(crate) fn graph_tree_entry_with_reader(
     reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
     tree: &GraphProllyTree,
     key: &str,
@@ -3984,15 +3996,27 @@ pub(crate) fn graph_payload_at_with_limit(
 ) -> GraphStoreResult<Option<GraphPayloadRecord>> {
     let mut reader = ProllyReader::new(store);
     reader.byte_limit = byte_limit;
-    let logical = graph_tree_entry_with_reader(&mut reader, logical_tree, key)?;
-    let payload = graph_tree_entry_with_reader(&mut reader, payload_tree, key)?;
-    let remaining = reader.remaining_bytes();
-    drop(reader);
+    graph_payload_at_with_reader(&mut reader, logical_tree, payload_tree, graph_version, key)
+}
+
+/// Reuse a verified tree reader and charge the selected payload against its
+/// cumulative budget as well as the tree pages it navigates.
+pub(crate) fn graph_payload_at_with_reader(
+    reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
+    logical_tree: &GraphProllyTree,
+    payload_tree: &GraphProllyTree,
+    graph_version: u64,
+    key: &str,
+) -> GraphStoreResult<Option<GraphPayloadRecord>> {
+    let logical = graph_tree_entry_with_reader(reader, logical_tree, key)?;
+    let payload = graph_tree_entry_with_reader(reader, payload_tree, key)?;
     match (logical, payload) {
         (None, None) => Ok(None),
         (Some(logical), Some(payload)) => {
-            validated_graph_payload_record(store, &logical, &payload, graph_version, remaining)
-                .map(Some)
+            validated_graph_payload_record_using(&logical, &payload, graph_version, |address| {
+                reader.fetch_chunk(address)
+            })
+            .map(Some)
         }
         _ => Err(GraphStoreError::new(
             "graph_payload_index_mismatch",
@@ -5840,6 +5864,17 @@ fn validated_graph_payload_record(
     graph_version: u64,
     byte_limit: Option<usize>,
 ) -> GraphStoreResult<GraphPayloadRecord> {
+    validated_graph_payload_record_using(logical, payload, graph_version, |address| {
+        read_graph_chunk(store, address, byte_limit)
+    })
+}
+
+fn validated_graph_payload_record_using(
+    logical: &GraphTreeEntry,
+    payload: &GraphTreeEntry,
+    graph_version: u64,
+    fetch: impl FnOnce(Hash) -> GraphStoreResult<Option<Arc<[u8]>>>,
+) -> GraphStoreResult<GraphPayloadRecord> {
     if logical.key != payload.key
         || logical.kind != payload.kind
         || logical.tombstone != payload.tombstone
@@ -5857,7 +5892,7 @@ fn validated_graph_payload_record(
             ),
         ));
     }
-    let bytes = read_graph_chunk(store, payload.object_hash, byte_limit)?.ok_or_else(|| {
+    let bytes = fetch(payload.object_hash)?.ok_or_else(|| {
         GraphStoreError::new(
             "graph_payload_missing",
             format!(
