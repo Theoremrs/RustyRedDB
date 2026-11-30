@@ -34,6 +34,8 @@ export declare class Database {
   verify(): { ok: boolean; stats: Record<string, unknown>; problems: Array<unknown> }
   mutate(batch: Batch): Commit
   getNode(id: string): Node | null
+  /** Read a property with explicit presence and canonical JSON text. */
+  getNodeProperty(id: string, property: string): { state: 'nodeMissing' | 'fieldMissing' | 'null' } | { state: 'value', codec: 'rustyred.graph-json.v1', canonicalJson: string }
   getEdge(id: string): Edge | null
   queryNodes(filter: NodeFilter): Array<Node>
   neighbors(filter: NeighborFilter): Array<Neighbor>

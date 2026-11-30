@@ -193,6 +193,13 @@ struct IdCall {
     id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodePropertyCall {
+    id: String,
+    property: String,
+}
+
 fn arguments<T: for<'de> Deserialize<'de>>(method: &str, args: Value) -> Outcome<T> {
     serde_json::from_value(args)
         .map_err(|error| Failure::new("invalid_arguments", format!("{method}: {error}")))
@@ -258,6 +265,13 @@ impl Session {
             "getNode" => {
                 let call: IdCall = arguments(method, args)?;
                 Ok(json!(self.live_node(&call.id)?.map(Node::from)))
+            }
+            "getNodeProperty" => {
+                let call: NodePropertyCall = arguments(method, args)?;
+                let property = self.handle()?.get_node_property(&call.id, &call.property)?;
+                serde_json::to_value(property).map_err(|error| {
+                    Failure::new("property_read_unserializable", error.to_string())
+                })
             }
             "getEdge" => {
                 let call: IdCall = arguments(method, args)?;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -202,4 +202,32 @@ test('a derived database stays near the size of its data', () => {
   assert.ok(after < before / 4, `${after} of ${before}`)
   assert.deepEqual(ids(db.fulltextSearch('Note', 'round 199', 5)), ['churn'])
   db.close()
+})
+
+test('reads the shared property codec golden from a reopened native file', () => {
+  const fixture = JSON.parse(readFileSync(new URL(
+    '../../rustyred/tests/fixtures/property-json-v1.json', import.meta.url,
+  ), 'utf8'))
+  const file = fresh()
+  const writer = Database.create(file, derived)
+  writer.mutate({ upsertNodes: [
+    { id: 'fixture', labels: ['Item'], properties: fixture.properties },
+    { id: 'invalid', labels: ['Item'], properties: ['field'] },
+    { id: 'wide', labels: ['Item'], properties: { integer: 18446744073709551615n } },
+  ] })
+  writer.close()
+
+  const reader = Database.openReadOnly(file)
+  for (const { node, property, expected } of fixture.lookups) {
+    assert.deepEqual(reader.getNodeProperty(node, property), expected)
+  }
+  assert.deepEqual(reader.getNodeProperty('wide', 'integer'), {
+    state: 'value',
+    codec: 'rustyred.graph-json.v1',
+    canonicalJson: '18446744073709551615',
+  })
+  assert.throws(() => reader.getNodeProperty('invalid', 'field'), {
+    code: 'property_container_not_object',
+  })
+  reader.close()
 })

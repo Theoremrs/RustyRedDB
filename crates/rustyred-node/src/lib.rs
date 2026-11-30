@@ -338,6 +338,20 @@ impl Database {
         Ok(self.live_node(&id)?.map(Node::from))
     }
 
+    /// Read a property with explicit presence and canonical JSON text.
+    #[napi(
+        ts_return_type = "{ state: 'nodeMissing' | 'fieldMissing' | 'null' } | { state: 'value', codec: 'rustyred.graph-json.v1', canonicalJson: string }"
+    )]
+    pub fn get_node_property(&self, id: String, property: String) -> Result<Value> {
+        let property = self
+            .handle()?
+            .get_node_property(&id, &property)
+            .map_err(failure)?;
+        serde_json::to_value(property).map_err(|error| {
+            napi::Error::new("property_read_unserializable".into(), error.to_string())
+        })
+    }
+
     #[napi]
     pub fn get_edge(&self, id: String) -> Result<Option<Edge>> {
         let edge = self.handle()?.engine().get_edge(&id).map_err(storage)?;

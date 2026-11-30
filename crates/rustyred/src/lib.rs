@@ -13,6 +13,7 @@ mod command;
 mod database;
 mod error;
 mod options;
+mod property;
 mod query;
 mod value;
 
@@ -23,6 +24,7 @@ pub use command::{
 pub use database::{Database, Inspection, MigrationReport};
 pub use error::{Error, ErrorBody, ErrorKind};
 pub use options::OpenOptions;
+pub use property::{PropertyRead, PROPERTY_JSON_CODEC_V1};
 pub use query::QueryResult;
 pub use value::{DatabaseBasis, DatabaseValue};
 

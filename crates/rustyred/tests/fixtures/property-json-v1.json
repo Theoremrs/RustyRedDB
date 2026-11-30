@@ -1,0 +1,20 @@
+{
+  "properties": {
+    "nullValue": null,
+    "emptyArray": [],
+    "emptyObject": {},
+    "emptyString": "",
+    "integer": 4294967295,
+    "nested": { "z": [3, true, "é"], "a": { "z": null, "b": "é" } }
+  },
+  "lookups": [
+    { "node": "absent", "property": "integer", "expected": { "state": "nodeMissing" } },
+    { "node": "fixture", "property": "absent", "expected": { "state": "fieldMissing" } },
+    { "node": "fixture", "property": "nullValue", "expected": { "state": "null" } },
+    { "node": "fixture", "property": "emptyArray", "expected": { "state": "value", "codec": "rustyred.graph-json.v1", "canonicalJson": "[]" } },
+    { "node": "fixture", "property": "emptyObject", "expected": { "state": "value", "codec": "rustyred.graph-json.v1", "canonicalJson": "{}" } },
+    { "node": "fixture", "property": "emptyString", "expected": { "state": "value", "codec": "rustyred.graph-json.v1", "canonicalJson": "\"\"" } },
+    { "node": "fixture", "property": "integer", "expected": { "state": "value", "codec": "rustyred.graph-json.v1", "canonicalJson": "4294967295" } },
+    { "node": "fixture", "property": "nested", "expected": { "state": "value", "codec": "rustyred.graph-json.v1", "canonicalJson": "{\"a\":{\"b\":\"é\",\"z\":null},\"z\":[3,true,\"é\"]}" } }
+  ]
+}

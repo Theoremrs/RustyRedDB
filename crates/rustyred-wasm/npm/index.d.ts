@@ -17,6 +17,10 @@ export interface Edge {
   properties: Record<string, unknown>
 }
 
+export type PropertyRead =
+  | { state: 'nodeMissing' | 'fieldMissing' | 'null' }
+  | { state: 'value'; codec: 'rustyred.graph-json.v1'; canonicalJson: string }
+
 /**
  * One atomic commit. Deletes apply before upserts, whatever the order of the
  * lists. Deleting a node also deletes its edges, except those this batch
@@ -82,6 +86,7 @@ export interface VerifyReport {
 export type Read =
   | { method: 'inspect' }
   | { method: 'getNode' | 'getEdge'; args: { id: string } }
+  | { method: 'getNodeProperty'; args: { id: string; property: string } }
   | { method: 'queryNodes'; args?: NodeFilter }
   | { method: 'neighbors'; args: NeighborFilter }
   | { method: 'query'; args: { cypher: string; params?: Record<string, unknown>; rowCap?: number } }
@@ -111,6 +116,8 @@ export declare class Database {
   verify(): Promise<VerifyReport>
   mutate(batch: Batch): Promise<Commit>
   getNode(id: string): Promise<Node | null>
+  /** Read a property with explicit presence and canonical JSON text. */
+  getNodeProperty(id: string, property: string): Promise<PropertyRead>
   getEdge(id: string): Promise<Edge | null>
   queryNodes(filter?: NodeFilter): Promise<Array<Node>>
   neighbors(filter: NeighborFilter): Promise<Array<Neighbor>>
