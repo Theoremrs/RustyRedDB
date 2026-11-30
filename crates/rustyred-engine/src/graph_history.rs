@@ -844,22 +844,31 @@ impl PinnedGraphHead {
 
     /// Read a node from the captured root using its chunk read budget.
     pub fn get_node(&self, id: &str) -> GraphStoreResult<Option<NodeRecord>> {
-        point_node(self.record(&format!("node/{id}"))?)
+        self.get_node_with_byte_limit(id, self.point_read_byte_limit)
+    }
+
+    /// Use a smaller cumulative chunk budget for a point read.
+    pub fn get_node_with_byte_limit(
+        &self,
+        id: &str,
+        byte_limit: usize,
+    ) -> GraphStoreResult<Option<NodeRecord>> {
+        point_node(self.record(&format!("node/{id}"), byte_limit)?)
     }
 
     /// Read an edge from the captured root using its chunk read budget.
     pub fn get_edge(&self, id: &str) -> GraphStoreResult<Option<EdgeRecord>> {
-        point_edge(self.record(&format!("edge/{id}"))?)
+        point_edge(self.record(&format!("edge/{id}"), self.point_read_byte_limit)?)
     }
 
-    fn record(&self, key: &str) -> GraphStoreResult<Option<GraphPayloadRecord>> {
+    fn record(&self, key: &str, byte_limit: usize) -> GraphStoreResult<Option<GraphPayloadRecord>> {
         graph_payload_at_with_limit(
             self.store.as_chunk_store(),
             &self.logical_tree,
             &self.payload_tree,
             self.graph_version,
             key,
-            Some(self.point_read_byte_limit),
+            Some(self.point_read_byte_limit.min(byte_limit)),
         )
     }
 }

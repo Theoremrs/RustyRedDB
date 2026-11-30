@@ -13,6 +13,8 @@ pub use bridge::{
     record_derivation_outputs, record_saturation_statement, retract_assumption_facts,
     surviving_support, sync_saturation_materialize,
 };
+#[doc(hidden)]
+pub use delta::path_view;
 pub use delta::{
     apply_delta, apply_distinct_for_predicates, derivation_delta_consumer_shape_note,
     drop_derived_facts, edge_fact, ensure_base_fact, ensure_observational_or_active_premise,
