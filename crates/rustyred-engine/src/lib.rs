@@ -490,12 +490,14 @@ pub use ranking::{
 };
 pub use reachability::{
     compact_committed_reachable, compact_committed_reachable_if_due,
-    compact_committed_reachable_with_limits, evaluate_compaction_policy, walk_committed_reachable,
-    walk_committed_reachable_with_limits, CompactionPolicy, CompactionPolicyDecision,
+    compact_committed_reachable_with_limits, compact_committed_reachable_with_retained_roots,
+    evaluate_compaction_policy, walk_committed_reachable, walk_committed_reachable_with_limits,
+    walk_committed_reachable_with_retained_roots, CompactionPolicy, CompactionPolicyDecision,
     CompactionPolicyState, CoreReachabilityCodec, PolicyCompactionOutcome, ReachabilityChild,
     ReachabilityCodec, ReachabilityCompactionReport, ReachabilityKind, ReachabilityLimits,
-    ReachabilityReport, ReachabilityStore, MAX_REACHABILITY_DEPTH, MAX_REACHABILITY_VISITS,
-    PRODUCTION_REACHABILITY_LIMITS,
+    ReachabilityReport, ReachabilityStore, RetainedRoot, RetainedRootChild, RetainedRootCodec,
+    MAX_REACHABILITY_DEPTH, MAX_REACHABILITY_VISITS, MAX_RETAINED_ROOT_CHILDREN,
+    MAX_RETAINED_ROOT_CHUNK_BYTES, PRODUCTION_REACHABILITY_LIMITS,
 };
 pub use read_model_index::{
     CompositeIndex, CompositeIndexDefinition, CompositeIndexEntry, CompositeIndexKey,
