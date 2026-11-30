@@ -7,5 +7,5 @@ publish = false
 [dependencies]
 # Reviewed implementation baseline. Release rehearsals set the exact candidate pin
 # in their isolated copy and record it; a path dependency is not release proof.
-rustyred = { git = "https://github.com/Travis-Gilbert/RustyRedDB", rev = "984453329f99ae41a5d40e0297218b242ff5075a" }
+rustyred = { git = "https://github.com/Theoremrs/RustyRedDB.git", rev = "b383dc1b95ff69aae02951d8f535eb16917f4e65" }
 serde_json = "1"
