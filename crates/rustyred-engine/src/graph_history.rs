@@ -23,6 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub mod article;
+pub(crate) mod legacy_requests;
+pub use legacy_requests::LegacyGraphCommitReceipt;
 
 const HISTORY_ROOT_DOMAIN: u8 = 16;
 const HISTORY_ENTRY_DOMAIN: u8 = 17;
@@ -141,6 +143,58 @@ pub struct GraphHistoryRoot {
     pub legacy_boundary: Option<Hash>,
 }
 
+/// Schema used internally for committed history. The legacy field goes
+/// between the archived indexes and the head fields in the existing wire.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryRootWire {
+    by_commit: GraphProllyTree,
+    by_transaction: GraphProllyTree,
+    retained_indexes: GraphProllyTree,
+    #[serde(
+        rename = "by_request",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    legacy_requests: Option<GraphProllyTree>,
+    head_commit: Hash,
+    head_transaction: u64,
+    coverage: GraphHistoryCoverage,
+    legacy_boundary: Option<Hash>,
+}
+
+pub(crate) struct StoredHistoryRoot {
+    pub(crate) graph: GraphHistoryRoot,
+    pub(crate) legacy_requests: Option<GraphProllyTree>,
+}
+
+impl StoredHistoryRoot {
+    pub(crate) fn from_bytes(address: Hash, bytes: &[u8]) -> GraphStoreResult<Self> {
+        let wire: HistoryRootWire = decode(HISTORY_ROOT_DOMAIN, address, bytes)?;
+        let graph = GraphHistoryRoot {
+            by_commit: wire.by_commit,
+            by_transaction: wire.by_transaction,
+            retained_indexes: wire.retained_indexes,
+            head_commit: wire.head_commit,
+            head_transaction: wire.head_transaction,
+            coverage: wire.coverage,
+            legacy_boundary: wire.legacy_boundary,
+        };
+        graph.validate()?;
+        if wire
+            .legacy_requests
+            .as_ref()
+            .is_some_and(|index| index.entries_total == 0)
+        {
+            return Err(invalid("legacy graph request index is empty"));
+        }
+        Ok(Self {
+            graph,
+            legacy_requests: wire.legacy_requests,
+        })
+    }
+}
+
 fn invalid(message: impl Into<String>) -> GraphStoreError {
     GraphStoreError::new("graph_history_integrity", message)
 }
@@ -242,7 +296,7 @@ impl GraphHistoryEntry {
 }
 
 impl GraphHistoryRoot {
-    pub fn to_bytes(&self) -> GraphStoreResult<Vec<u8>> {
+    fn validate(&self) -> GraphStoreResult<()> {
         if self.by_commit.entries_total != self.by_transaction.entries_total
             || self.by_commit.entries_total == 0
         {
@@ -251,11 +305,16 @@ impl GraphHistoryRoot {
         if matches!(self.coverage, GraphHistoryCoverage::Unavailable) {
             return Err(invalid("recorded history must declare coverage"));
         }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> GraphStoreResult<Vec<u8>> {
+        self.validate()?;
         encode(HISTORY_ROOT_DOMAIN, self)
     }
     pub fn from_bytes(address: Hash, bytes: &[u8]) -> GraphStoreResult<Self> {
         let value: Self = decode(HISTORY_ROOT_DOMAIN, address, bytes)?;
-        value.to_bytes()?;
+        value.validate()?;
         Ok(value)
     }
 }
@@ -272,8 +331,8 @@ pub(crate) fn decode_legacy_roots(
 pub(crate) fn load_history_root(
     store: &dyn ChunkStore,
     address: Hash,
-) -> GraphStoreResult<GraphHistoryRoot> {
-    GraphHistoryRoot::from_bytes(address, &load(store, address)?)
+) -> GraphStoreResult<StoredHistoryRoot> {
+    StoredHistoryRoot::from_bytes(address, &load(store, address)?)
 }
 
 fn index_entry(key: String, object_hash: Hash) -> GraphTreeEntry {
@@ -292,7 +351,7 @@ fn transaction_key(transaction: u64) -> String {
 /// publication window. This function never changes the committed catalog.
 pub(crate) fn append_history(
     store: &dyn ChunkStore,
-    prior: Option<&GraphHistoryRoot>,
+    prior: Option<&StoredHistoryRoot>,
     legacy: Option<&GraphRevisionRoots>,
     entry: &GraphHistoryEntry,
 ) -> GraphStoreResult<(Hash, GraphHistoryRoot)> {
@@ -303,7 +362,7 @@ pub(crate) fn append_history(
     let txn_key = transaction_key(entry.roots.transaction);
     let by_commit_entry = index_entry(commit_key.clone(), address);
     let by_txn_entry = index_entry(txn_key.clone(), address);
-    let root = if let Some(prior) = prior {
+    let root = if let Some(prior) = prior.map(|state| &state.graph) {
         if entry.roots.transaction <= prior.head_transaction
             || entry.commit.parent_commits.first() != Some(&prior.head_commit)
         {
@@ -368,7 +427,11 @@ pub(crate) fn append_history(
         };
         single_entry_root(store, entry, address, coverage, legacy_boundary)?
     };
-    write_history_root(store, root)
+    write_history_root(
+        store,
+        root,
+        prior.and_then(|state| state.legacy_requests.as_ref()),
+    )
 }
 
 /// Stage a history that starts again at `entry`. Earlier revisions are no
@@ -377,6 +440,7 @@ pub(crate) fn append_history(
 pub(crate) fn restart_history(
     store: &dyn ChunkStore,
     entry: &GraphHistoryEntry,
+    legacy_requests: Option<&GraphProllyTree>,
 ) -> GraphStoreResult<(Hash, GraphHistoryRoot)> {
     let bytes = entry.to_bytes()?;
     let address = Hash::of(&bytes);
@@ -386,7 +450,7 @@ pub(crate) fn restart_history(
         prior_history_unavailable: true,
     };
     let root = single_entry_root(store, entry, address, coverage, None)?;
-    write_history_root(store, root)
+    write_history_root(store, root, legacy_requests)
 }
 
 fn single_entry_root(
@@ -412,8 +476,26 @@ fn single_entry_root(
 fn write_history_root(
     store: &dyn ChunkStore,
     root: GraphHistoryRoot,
+    legacy_requests: Option<&GraphProllyTree>,
 ) -> GraphStoreResult<(Hash, GraphHistoryRoot)> {
-    let bytes = root.to_bytes()?;
+    let bytes = if let Some(index) = legacy_requests {
+        root.validate()?;
+        encode(
+            HISTORY_ROOT_DOMAIN,
+            &HistoryRootWire {
+                by_commit: root.by_commit.clone(),
+                by_transaction: root.by_transaction.clone(),
+                retained_indexes: root.retained_indexes.clone(),
+                legacy_requests: Some(index.clone()),
+                head_commit: root.head_commit,
+                head_transaction: root.head_transaction,
+                coverage: root.coverage.clone(),
+                legacy_boundary: root.legacy_boundary,
+            },
+        )?
+    } else {
+        root.to_bytes()?
+    };
     let address = Hash::of(&bytes);
     store.write(&[(address, &bytes)])?;
     Ok((address, root))
@@ -453,7 +535,9 @@ impl PinnedGraphHistory {
     ) -> GraphStoreResult<Self> {
         validate_roots(&head)?;
         let root = history
-            .map(|address| load_history_root(store.as_chunk_store(), address))
+            .map(|address| {
+                load_history_root(store.as_chunk_store(), address).map(|state| state.graph)
+            })
             .transpose()?;
         let pinned = Self { store, root, head };
         if let Some(root) = &pinned.root {

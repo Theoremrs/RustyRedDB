@@ -24,7 +24,7 @@ use crate::file_lock::FileExt;
 use crate::fulltext_store::FullTextHit;
 use crate::fulltext_store::FullTextStore;
 use crate::graph_history::{
-    append_history, load_history_root, restart_history, GraphCommitMetadata,
+    append_history, legacy_requests, load_history_root, restart_history, GraphCommitMetadata,
     GraphCommitPublication, GraphCommitReceipt, GraphHistoryEntry, GraphRevisionRoots,
     PinnedGraphHead, PinnedGraphHistory,
 };
@@ -3139,6 +3139,26 @@ impl RedCoreGraphStore {
         Ok(Some((receipt, committed)))
     }
 
+    /// Read a legacy receipt by its original stored key in this mounted view.
+    /// Absence describes this view. It cannot authorize submission or retry
+    /// through the canonical command interface.
+    pub fn legacy_graph_commit_receipt(
+        &self,
+        key: Hash,
+    ) -> GraphStoreResult<Option<crate::graph_history::LegacyGraphCommitReceipt>> {
+        self.ensure_graph_mirror_usable()?;
+        let Some(address) = self.history_root else {
+            return Ok(None);
+        };
+        let backend = self.chunk_store.get();
+        let store = backend.as_chunk_store();
+        let history = load_history_root(store, address)?;
+        let Some(index) = history.legacy_requests else {
+            return Ok(None);
+        };
+        legacy_requests::lookup(store, &index, history.graph.head_transaction, key)
+    }
+
     pub fn pin_graph_history(&self) -> GraphStoreResult<PinnedGraphHistory> {
         let roots = self.revision_roots()?.ok_or_else(|| {
             GraphStoreError::new(
@@ -5014,7 +5034,7 @@ impl RedCoreGraphStore {
                     ordered_designations: state.ordered_designations.clone(),
                 },
             )?;
-            let header = pin.entry(history.head_commit)?.commit;
+            let header = pin.entry(history.graph.head_commit)?.commit;
             if header.commit_hash != state.logical_commit
                 || header.tree_hash != state.logical_tree.root
             {
@@ -5866,7 +5886,10 @@ impl RedCoreGraphStore {
                 )?
                 .0
             } else {
-                restart_history(&publication, &entry)?.0
+                let legacy_requests = prior_history
+                    .as_ref()
+                    .and_then(|state| state.legacy_requests.as_ref());
+                restart_history(&publication, &entry, legacy_requests)?.0
             })
         };
 
@@ -8075,6 +8098,10 @@ mod tests;
 #[cfg(test)]
 #[path = "graph_history_tests.rs"]
 mod graph_history_tests;
+
+#[cfg(all(test, unix))]
+#[path = "graph_legacy_request_history_tests.rs"]
+mod graph_legacy_request_history_tests;
 
 #[cfg(all(test, unix))]
 #[path = "graph_retention_tests.rs"]
