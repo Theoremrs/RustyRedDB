@@ -38,6 +38,7 @@ export async function verifyCanonicalSnapshot(page, path, check) {
     const open = (worker, file = selected, budgets = limits, dir = directory) =>
       call(worker, { op: 'open', directory: dir, file, limits: budgets })
     await write(selected, bytes)
+    await write('empty.RR', bytes.slice(0, 4096))
     await write('foreign.RR', new Uint8Array(4096))
     await write('torn.RR', [...bytes, 0xff])
     const worker = createWorker()
@@ -47,6 +48,9 @@ export async function verifyCanonicalSnapshot(page, path, check) {
       const busy = await open(other)
       const row = await call(worker, { op: 'getNode', id: 'canonical-node' })
       const missing = await call(worker, { op: 'getNode', id: 'missing-node' })
+      await call(worker, { op: 'close' })
+      const empty = await open(worker, 'empty.RR')
+      const emptyBusy = await open(other, 'empty.RR')
       await call(worker, { op: 'close' })
       const zeroOpen = await open(worker, selected, { ...limits, pointBytes: 0 })
       const zeroRead = await call(worker, { op: 'getNode', id: 'canonical-node' })
@@ -61,7 +65,7 @@ export async function verifyCanonicalSnapshot(page, path, check) {
       const selectedAfter = await read(selected)
       const tornAfter = await read('torn.RR')
       return {
-        mounted, busy, row, missing, zeroOpen, zeroRead, small, frames, badLimits, foreign, torn,
+        mounted, busy, row, missing, empty, emptyBusy, zeroOpen, zeroRead, small, frames, badLimits, foreign, torn,
         missingFile, missingDir, selectedAfter, tornAfter,
         fileAbsent: await absent(dir, 'getFileHandle', 'absent.RR'),
         directoryAbsent: await absent(root, 'getDirectoryHandle', 'absent-canonical-directory'),
@@ -81,7 +85,8 @@ export async function verifyCanonicalSnapshot(page, path, check) {
     { mountMs: result.mounted.elapsedMs, sourceBytes: bytes.length })
   check('canonical OPFS retained point reads and access handle',
     result.row.value?.properties.title === 'Retained canonical record'
-      && result.missing.value === null && result.busy.code === 'rr_open_io',
+      && result.missing.value === null && result.busy.code === 'rr_open_io'
+      && result.empty.value?.physicalCommit === null && result.emptyBusy.code === 'rr_open_io',
     { pointMs: result.row.elapsedMs })
   check('canonical OPFS refuses source, frame and zero point budgets',
     result.zeroOpen.value?.transaction === '1' && result.zeroRead.code === 'chunk_read_bound_refused'

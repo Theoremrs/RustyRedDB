@@ -177,3 +177,17 @@ fn portable_admission_bounds_source_frames_and_damaged_extent_before_payload_rea
     assert_eq!(error.code, "chunk_store_inventory_torn_tail");
     assert_eq!(damaged.0.lock().unwrap().read_bytes, torn.len());
 }
+
+#[test]
+fn empty_snapshot_retains_the_selected_source_until_drop() {
+    let directory = tempfile::tempdir().unwrap();
+    let bytes = fixture(&directory.path().join("snapshot.RR"));
+    let source = ObservedLog::new(bytes[..RR_HEADER_LEN as usize].to_vec());
+    let snapshot =
+        RustyRed::open_portable_graph_snapshot(Box::new(source.clone()), limits()).unwrap();
+    assert!(snapshot.committed.is_none());
+    assert!(snapshot.graph.is_none());
+    assert_eq!(Arc::strong_count(&source.0), 2);
+    drop(snapshot);
+    assert_eq!(Arc::strong_count(&source.0), 1);
+}

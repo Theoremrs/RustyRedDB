@@ -89,6 +89,8 @@ pub struct PortableGraphSnapshot {
     pub database: DatabaseId,
     pub committed: Option<CommittedRoot>,
     pub graph: Option<PinnedGraphHead>,
+    // Keep the selected handle even when the journal has no committed graph.
+    _source: Arc<PortableJournal>,
 }
 
 /// One open `.RR` database.
@@ -366,8 +368,9 @@ impl RustyRed {
         }
         let (store, committed) =
             PortableJournal::open(source, length, RR_HEADER_LEN, limits.frames)?;
+        let store = Arc::new(store);
         let graph = crate::graph_store::pin_graph_snapshot(
-            Arc::new(store),
+            store.clone(),
             committed.as_ref().map(|head| head.root),
             limits.state_bytes,
             limits.point_bytes,
@@ -376,6 +379,7 @@ impl RustyRed {
             database: header.database().clone(),
             committed,
             graph,
+            _source: store,
         })
     }
 
