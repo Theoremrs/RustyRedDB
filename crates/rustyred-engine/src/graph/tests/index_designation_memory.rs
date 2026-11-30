@@ -369,4 +369,16 @@ fn scoped_relational_index_build_visits_only_selected_row_bodies() {
     let fresh = execute_query(&lens, query("active", "new")).unwrap();
     assert_eq!(fresh.trace.full_relation_scans, 0);
     assert_eq!(fresh.rows[0].values["r.id"].as_str(), Some("shared"));
+    let mut row = lens.relation("archive").unwrap().get("shared").unwrap();
+    row.values
+        .insert("tag".into(), ScalarValue::String("updated".into()));
+    row.properties["tag"] = json!("updated");
+    lens.upsert_row(row).unwrap();
+    let updated = execute_query(&lens, query("active", "updated")).unwrap();
+    assert_eq!(updated.trace.full_relation_scans, 0);
+    assert_eq!(updated.rows[0].values["r.id"].as_str(), Some("shared"));
+    assert!(execute_query(&lens, query("active", "new"))
+        .unwrap()
+        .rows
+        .is_empty());
 }
