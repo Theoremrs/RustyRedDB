@@ -8297,6 +8297,13 @@ impl GraphRead for RedCoreGraphStore {
         self.store.query_nodes(query)
     }
 
+    fn query_node_refs(
+        &self,
+        query: &NodeQuery,
+    ) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        self.store.query_node_refs(query)
+    }
+
     fn neighbors(&self, query: NeighborQuery) -> Vec<NeighborHit> {
         self.store.neighbors(query)
     }
