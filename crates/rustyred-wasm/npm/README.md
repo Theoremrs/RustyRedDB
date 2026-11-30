@@ -53,13 +53,31 @@ The client starts its worker with `new Worker(new URL('./worker.js', import.meta
 
 ## Read an existing canonical snapshot
 
-A dedicated worker that owns the selected, retained generation can use
-`CanonicalSnapshot` from the generated `rustyred_wasm.js` bindings. Call
-`CanonicalSnapshot.openExisting(directory, filename, JSON.stringify(limits))`
-with the explicit OPFS directory and filename. It acquires the existing file's
-sync access handle. An absent path remains absent. The caller supplies a
-complete, quiescent canonical `.RR` or immutable export and keeps the generation
-selected for the reader's lifetime. Release the handle with `snapshot.free()`.
+In a dedicated worker, import the optional canonical reader and initialize its
+Wasm module.
+
+```js
+import init, { CanonicalSnapshot } from '@rustyreddb/browser/canonical'
+
+await init()
+const snapshot = await CanonicalSnapshot.openExisting('snapshots', 'notes.RR', JSON.stringify({
+  sourceBytes: 1 << 20,
+  frames: 256,
+  mountDecodeBytes: 4 << 20,
+  stateBytes: 64 << 10,
+  pointBytes: 64 << 10,
+}))
+try {
+  console.log(JSON.parse(snapshot.getNode('note:a')))
+} finally {
+  snapshot.free()
+}
+```
+
+Supply the explicit OPFS directory and filename of the complete, quiescent
+canonical `.RR` or immutable export. The reader acquires and retains the
+existing file's exclusive sync access handle. An absent path remains absent.
+Keep the generation selected for the reader's lifetime.
 
 The limit keys are `sourceBytes`, `frames`, `mountDecodeBytes`, `stateBytes`
 and `pointBytes`. `basis()` returns the database and physical, catalog, logical
@@ -72,10 +90,12 @@ validate a duplicate, catalog, or graph descriptor consumes the same mount
 budget. Subsequent point reads use the captured index and their separate
 cumulative point limit.
 
-The browser oracle can include this profile by setting `RUSTYRED_CANONICAL_FIXTURE`
-to the disposable file produced by `cargo run --locked -p rustyred-wasm
+The browser oracle can include this profile by installing TypeScript 5.9.3
+alongside Playwright and setting `RUSTYRED_CANONICAL_FIXTURE` to the disposable
+file produced by `cargo run --locked -p rustyred-wasm
 --example canonical_snapshot_fixture -- /path/to/fixture.RR` before running
-`npm run oracle`.
+`npm run oracle`. The oracle packs and installs the npm package into a
+temporary consumer and resolves the canonical entry there.
 
 ## Building
 

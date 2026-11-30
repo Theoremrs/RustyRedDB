@@ -1,8 +1,10 @@
-import init, { CanonicalSnapshot } from '../pkg/rustyred_wasm.js'
+const entry = new URL(import.meta.url).searchParams.get('entry')
+const binding = import(entry)
 
 let snapshot
 addEventListener('message', async ({ data }) => {
   try {
+    const { default: init, CanonicalSnapshot } = await binding
     if (data.op === 'open') await init()
     const start = performance.now()
     let value

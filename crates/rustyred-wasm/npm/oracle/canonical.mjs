@@ -1,8 +1,45 @@
-import { readFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
-export async function verifyCanonicalSnapshot(page, path, check) {
+const run = promisify(execFile)
+export const canonicalPackageRoute = '/canonical-package/'
+
+export async function installCanonicalPackage(source) {
+  const consumer = await mkdtemp(join(tmpdir(), 'rustyred-canonical-oracle-'))
+  const cleanup = () => rm(consumer, { recursive: true, force: true })
+  try {
+    const { stdout } = await run('npm', ['pack', '--json', '--pack-destination', consumer], { cwd: source })
+    const [{ filename }] = JSON.parse(stdout)
+    await writeFile(join(consumer, 'package.json'), '{"private":true,"type":"module"}\n')
+    await run('npm', ['install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund',
+      '--no-package-lock', join(consumer, filename)], { cwd: consumer })
+    const { stdout: entryUrl } = await run(process.execPath, ['--input-type=module', '--eval', `
+      import init, { CanonicalSnapshot } from '@rustyreddb/browser/canonical'
+      if (typeof init !== 'function' || typeof CanonicalSnapshot.openExisting !== 'function') {
+        throw new Error('installed canonical package export is incomplete')
+      }
+      console.log(import.meta.resolve('@rustyreddb/browser/canonical'))
+    `], { cwd: consumer })
+    await copyFile(new URL('./canonical-types.ts', import.meta.url), join(consumer, 'consumer.ts'))
+    const tsc = fileURLToPath(import.meta.resolve('typescript/lib/tsc.js'))
+    await run(process.execPath, [tsc, '--noEmit', '--strict', '--module', 'nodenext',
+      '--target', 'esnext', 'consumer.ts'], { cwd: consumer })
+    const installed = join(consumer, 'node_modules', '@rustyreddb', 'browser')
+    const entry = canonicalPackageRoute + relative(installed, fileURLToPath(entryUrl.trim()))
+    return { installed, entry, cleanup }
+  } catch (error) {
+    await cleanup()
+    throw error
+  }
+}
+
+export async function verifyCanonicalSnapshot(page, path, entry, check) {
   const bytes = [...await readFile(path)]
-  const result = await page.evaluate(async (bytes) => {
+  const result = await page.evaluate(async ({ bytes, entry }) => {
     const root = await navigator.storage.getDirectory()
     const directory = 'canonical-oracle'
     const selected = 'selected.RR'
@@ -25,7 +62,7 @@ export async function verifyCanonicalSnapshot(page, path, check) {
         return error.name === 'NotFoundError'
       }
     }
-    const createWorker = () => new Worker('/oracle/canonical-worker.js', { type: 'module' })
+    const createWorker = () => new Worker(`/oracle/canonical-worker.js?entry=${encodeURIComponent(entry)}`, { type: 'module' })
     const call = (worker, request) => new Promise((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error('canonical worker timed out')), 10_000)
       worker.addEventListener('message', ({ data }) => {
@@ -77,7 +114,7 @@ export async function verifyCanonicalSnapshot(page, path, check) {
       worker.terminate()
       other.terminate()
     }
-  }, bytes)
+  }, { bytes, entry })
   const exact = (a, b) => a.length === b.length && a.every((byte, i) => byte === b[i])
   const basis = result.mounted.value
   check('canonical OPFS mount preserves a physical and logical basis',
