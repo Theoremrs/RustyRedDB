@@ -1802,9 +1802,9 @@ enum ScanMode {
     Repair,
     /// Read the same committed state and leave the bytes alone.
     ReadOnly,
-    /// Validate every physical frame without repairing or ignoring a suffix.
+    /// Validate all frames and catalog references for inventory or portable mount.
     InventoryCheck,
-    /// Strict read-only capture with an index capacity limit.
+    /// Strict capture on the native file while holding its shared writer lock.
     #[cfg_attr(not(unix), allow(dead_code))]
     QuiescentSnapshot { max_distinct_chunks: usize },
 }
@@ -1831,23 +1831,13 @@ fn scan_journal(
         .map_err(|error| journal_io("stat journal", error))?
         .len();
     let mut offset = body_offset;
-    if let ScanMode::QuiescentSnapshot {
-        max_distinct_chunks,
-    } = mode
-    {
-        let scan = scan_complete_snapshot(
-            file,
-            file_len,
-            body_offset,
-            max_distinct_chunks,
-            usize::MAX,
-            None,
-        )?;
+    if matches!(mode, ScanMode::QuiescentSnapshot { .. }) {
+        let scan = scan_complete_snapshot(file, file_len, body_offset, mode, usize::MAX, None)?;
         file.seek(SeekFrom::End(0))
             .map_err(|error| journal_io("seek journal end", error))?;
         return Ok(scan.into_parts());
     }
-    let mut scan = JournalScan::new(body_offset);
+    let mut scan = JournalScan::new(body_offset, mode);
     while offset < file_len {
         file.seek(SeekFrom::Start(offset))
             .map_err(|error| journal_io("seek journal scan", error))?;
@@ -1957,6 +1947,7 @@ impl MountDecodeBudget {
 }
 
 struct JournalScan {
+    mode: ScanMode,
     index: HashMap<Hash, RecordLocation>,
     chunk_lengths: HashMap<Hash, u64>,
     committed: Option<CommittedRoot>,
@@ -1964,8 +1955,9 @@ struct JournalScan {
 }
 
 impl JournalScan {
-    fn new(body_offset: u64) -> Self {
+    fn new(body_offset: u64, mode: ScanMode) -> Self {
         Self {
+            mode,
             index: HashMap::new(),
             chunk_lengths: HashMap::new(),
             committed: None,
@@ -2026,7 +2018,16 @@ impl JournalScan {
             RecordKind::Root => {
                 let root = CommittedRoot::from_bytes(&frame.payload)?;
                 root.verify_commit(frame.address)?;
-                validate_catalog_against_index(file, &self.index, root.root, file_end, decode)?;
+                // The shared lock keeps the native file's already checked catalog
+                // and named chunks stable between consecutive commits to that catalog.
+                let already_checked = matches!(self.mode, ScanMode::QuiescentSnapshot { .. })
+                    && self
+                        .committed
+                        .as_ref()
+                        .is_some_and(|previous| previous.root == root.root);
+                if !already_checked {
+                    validate_catalog_against_index(file, &self.index, root.root, file_end, decode)?;
+                }
                 if let Some(previous) = &self.committed {
                     if root.meta.parents != vec![previous.commit] {
                         return Err(corrupt(format!(
@@ -2054,11 +2055,17 @@ fn scan_complete_snapshot(
     file: &mut (impl Read + Seek),
     file_len: u64,
     body_offset: u64,
-    max_distinct_chunks: usize,
+    mode: ScanMode,
     max_frames: usize,
     mut decode: Option<&mut MountDecodeBudget>,
 ) -> GraphStoreResult<JournalScan> {
-    let mut scan = JournalScan::new(body_offset);
+    let max_distinct_chunks = match mode {
+        ScanMode::QuiescentSnapshot {
+            max_distinct_chunks,
+        } => max_distinct_chunks,
+        _ => MAX_QUIESCENT_SNAPSHOT_CHUNKS,
+    };
+    let mut scan = JournalScan::new(body_offset, mode);
     let mut offset = body_offset;
     let mut frames = 0;
     while offset < file_len {
@@ -3097,6 +3104,100 @@ mod tests {
             open(1).unwrap_err().code,
             "chunk_store_snapshot_index_limit"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quiescent_scan_reuses_only_the_immediately_preceding_catalog_check() {
+        struct ObservedFile {
+            file: File,
+            offsets: [u64; 4],
+            reads_at_offset: [usize; 4],
+        }
+
+        impl Read for ObservedFile {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                let offset = self.file.stream_position()?;
+                for (target, count) in self.offsets.iter().zip(&mut self.reads_at_offset) {
+                    *count += usize::from(offset == *target);
+                }
+                self.file.read(bytes)
+            }
+        }
+
+        impl Seek for ObservedFile {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.file.seek(position)
+            }
+        }
+
+        let journal = TestJournal::new("quiescent-consecutive-catalogs");
+        let store = JournalChunkStore::open(&journal.path).unwrap();
+        let (graph_a, catalog_a) = chunk_store_write_graph_catalog(&store, b"graph A");
+        let (graph_b, catalog_b) = chunk_store_write_graph_catalog(&store, b"graph B differs");
+        let mut root_payload_bytes = 0;
+        for (index, catalog) in [catalog_a, catalog_a, catalog_b, catalog_b, catalog_a]
+            .into_iter()
+            .enumerate()
+        {
+            store
+                .commit(catalog, chunk_store_meta(index as u64 + 1))
+                .unwrap();
+            let committed = store.committed_root().unwrap().unwrap();
+            root_payload_bytes += committed.to_bytes().unwrap().len();
+        }
+        let expected_head = store.committed_root().unwrap().unwrap();
+        let (offsets, payload_lengths) = {
+            let state = store.lock_state().unwrap();
+            let addresses = [graph_a, catalog_a, graph_b, catalog_b];
+            (
+                addresses.map(|address| state.index[&address].offset),
+                addresses.map(|address| usize::try_from(state.chunk_lengths[&address]).unwrap()),
+            )
+        };
+        drop(store);
+
+        let scan = |mode, decode| {
+            let file = File::open(&journal.path).unwrap();
+            if matches!(mode, ScanMode::QuiescentSnapshot { .. }) {
+                FileExt::try_lock_shared(&file).unwrap();
+            }
+            let file_len = file.metadata().unwrap().len();
+            let mut source = ObservedFile {
+                file,
+                offsets,
+                reads_at_offset: [0; 4],
+            };
+            let result = scan_complete_snapshot(&mut source, file_len, 0, mode, 9, decode).unwrap();
+            assert_eq!(result.committed, Some(expected_head.clone()));
+            assert_eq!(result.index.len(), 4);
+            source.reads_at_offset
+        };
+        assert_eq!(
+            scan(
+                ScanMode::QuiescentSnapshot {
+                    max_distinct_chunks: 4,
+                },
+                None,
+            ),
+            [3, 3, 2, 2]
+        );
+
+        // Portable checks A three times and B twice, in addition to the initial
+        // scan of every chunk and root frame.
+        let [graph_a_len, catalog_a_len, graph_b_len, catalog_b_len] = payload_lengths;
+        let expected_decode = root_payload_bytes
+            + 4 * (graph_a_len + catalog_a_len)
+            + 3 * (graph_b_len + catalog_b_len);
+        let mut decode = MountDecodeBudget {
+            limit: expected_decode,
+            decoded: 0,
+        };
+        assert_eq!(
+            scan(ScanMode::InventoryCheck, Some(&mut decode)),
+            [4, 4, 3, 3]
+        );
+        assert_eq!(decode.decoded, expected_decode);
     }
 
     fn chunk_store_meta(version: u64) -> CommitMeta {
