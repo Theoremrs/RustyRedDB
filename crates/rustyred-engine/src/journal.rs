@@ -2534,6 +2534,7 @@ fn read_frame_in_extent(
     if available.is_some_and(|available| frame_len > available) {
         return Err(FrameReadError::Partial);
     }
+    let bounded_decode = max_bytes.is_some() || decode.is_some();
     if let Some(decode) = decode {
         decode
             .charge(decoded_len)
@@ -2570,8 +2571,8 @@ fn read_frame_in_extent(
     if crc.finalize() != expected_crc {
         return Err(FrameReadError::BadCrc { frame_len });
     }
-    let payload =
-        decode_payload(encoding, encoded, decoded_len).map_err(FrameReadError::Semantic)?;
+    let payload = decode_payload(encoding, encoded, decoded_len, bounded_decode)
+        .map_err(FrameReadError::Semantic)?;
     Ok(DecodedFrame {
         kind,
         address,
@@ -2597,6 +2598,7 @@ fn decode_payload(
     encoding: PayloadEncoding,
     encoded: Vec<u8>,
     decoded_len: usize,
+    bounded_decode: bool,
 ) -> GraphStoreResult<Vec<u8>> {
     let payload = match encoding {
         PayloadEncoding::Raw => {
@@ -2609,21 +2611,30 @@ fn decode_payload(
             encoded
         }
         PayloadEncoding::Zstd => {
-            let decoder = zstd::stream::read::Decoder::new(encoded.as_slice())
-                .map_err(|error| corrupt(format!("invalid zstd payload: {error}")))?;
-            let take_limit = u64::try_from(decoded_len)
-                .map_err(|_| size_overflow())?
-                .checked_add(1)
-                .ok_or_else(size_overflow)?;
-            let mut payload = Vec::with_capacity(decoded_len);
-            decoder
-                .take(take_limit)
-                .read_to_end(&mut payload)
-                .map_err(|error| corrupt(format!("invalid zstd payload: {error}")))?;
-            if payload.len() != decoded_len {
+            let invalid_zstd = |error| corrupt(format!("invalid zstd payload: {error}"));
+            let (payload, written) = if bounded_decode {
+                // The admitted output buffer also supplies Zstandard's decode history.
+                let mut payload = vec![0; decoded_len];
+                let written = zstd::bulk::decompress_to_buffer(&encoded, payload.as_mut_slice())
+                    .map_err(invalid_zstd)?;
+                (payload, written)
+            } else {
+                let decoder =
+                    zstd::stream::read::Decoder::new(encoded.as_slice()).map_err(invalid_zstd)?;
+                let take_limit = u64::try_from(decoded_len)
+                    .map_err(|_| size_overflow())?
+                    .checked_add(1)
+                    .ok_or_else(size_overflow)?;
+                let mut payload = Vec::with_capacity(decoded_len);
+                let written = decoder
+                    .take(take_limit)
+                    .read_to_end(&mut payload)
+                    .map_err(invalid_zstd)?;
+                (payload, written)
+            };
+            if written != decoded_len {
                 return Err(corrupt(format!(
-                    "decoded payload length {} does not match declared length {decoded_len}",
-                    payload.len()
+                    "decoded payload length {written} does not match declared length {decoded_len}"
                 )));
             }
             payload
@@ -4457,6 +4468,17 @@ mod tests {
         store.write(&[(address, &payload)]).unwrap();
         assert!(fs::metadata(&fixture.path).unwrap().len() < 16 * 1024);
         assert_eq!(&*store.get(address).unwrap().unwrap(), payload.as_slice());
+        assert_eq!(
+            &*store.get_bounded(address, payload.len()).unwrap().unwrap(),
+            payload.as_slice()
+        );
+        assert_eq!(
+            store
+                .get_bounded(address, payload.len() - 1)
+                .unwrap_err()
+                .code,
+            "chunk_read_bound_refused"
+        );
     }
 
     #[test]
@@ -4821,7 +4843,7 @@ mod bounded_frame_admission_tests {
         let encoded = vec![b'x'; 64 * 1024];
         let allocation = encoded.as_ptr();
         let decoded_len = encoded.len();
-        let decoded = decode_payload(PayloadEncoding::Raw, encoded, decoded_len).unwrap();
+        let decoded = decode_payload(PayloadEncoding::Raw, encoded, decoded_len, true).unwrap();
         assert_eq!(decoded.as_ptr(), allocation);
         assert_eq!(decoded.len(), decoded_len);
     }
