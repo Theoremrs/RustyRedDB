@@ -57,6 +57,7 @@ impl Database {
         params: &BTreeMap<String, Value>,
         row_cap: usize,
     ) -> Result<QueryResult, Error> {
+        self.require_current_graph()?;
         let parsed = parse_cypher_pest(cypher, params).map_err(Error::from_query)?;
         match classify_ast(&parsed).map_err(Error::from_query)? {
             ClauseClass::Read => {}

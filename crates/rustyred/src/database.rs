@@ -20,6 +20,7 @@ use theorem_surface_contracts::desktop::DeviceId;
 
 use crate::error::{Error, ErrorKind};
 use crate::options::OpenOptions;
+use crate::DatabaseValue;
 
 /// One open Rusty Red database.
 ///
@@ -76,7 +77,7 @@ impl Database {
         }
         let device = DeviceId::new(&options.device_name);
         let file = RustyRed::create(path, &device).map_err(Error::from_storage)?;
-        let graph = open_graph(file.store().clone(), options)?;
+        let graph = open_graph(&file, options)?;
         Ok(Self {
             graph,
             file: Some(file),
@@ -97,7 +98,7 @@ impl Database {
         require_existing(path)?;
         let device = DeviceId::new(&options.device_name);
         let file = RustyRed::open(path, &device).map_err(Error::from_storage)?;
-        let mut graph = open_graph(file.store().clone(), options)?;
+        let mut graph = open_graph(&file, options)?;
         graph
             .publish_rebuilt_fulltext()
             .map_err(Error::from_storage)?;
@@ -118,7 +119,7 @@ impl Database {
         let path = path.as_ref();
         require_existing(path)?;
         let file = RustyRed::open_read_only(path).map_err(Error::from_storage)?;
-        let graph = open_graph(file.store().clone(), &OpenOptions::default())?;
+        let graph = open_graph(&file, &OpenOptions::default())?;
         Ok(Self {
             graph,
             file: Some(file),
@@ -241,12 +242,55 @@ impl Database {
         self.path.as_deref()
     }
 
+    /// Access granted at open. Fallible writes also check current graph health.
     pub fn is_writable(&self) -> bool {
         self.writable
     }
 
-    /// The engine this handle is using. Write methods on it are not available
-    /// through a shared reference. [`Self::engine_mut`] refuses a read-only open.
+    /// Capture an immutable basis on a writable native `.RR` database.
+    ///
+    /// Capture copies fixed-size root descriptors from the open graph. Later commits and
+    /// history pruning can advance the database while the value keeps reading
+    /// its original revision. Compaction is refused until all values drop.
+    /// Other database profiles return `database_value_unsupported`.
+    pub fn value(&self) -> Result<DatabaseValue, Error> {
+        let file = self.native_writer().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Storage,
+                "database_value_unsupported",
+                "retained database values require the writable native .RR graph",
+            )
+        })?;
+        self.require_current_graph()?;
+        let lease = file.store().retain_reads().map_err(Error::from_storage)?;
+        let revision = self
+            .graph
+            .pin_graph_head(DatabaseValue::POINT_READ_BYTE_LIMIT)
+            .map_err(Error::from_storage)?;
+        Ok(DatabaseValue::new(file.database(), revision, Some(lease)))
+    }
+
+    pub(crate) fn reliable_writer_id(&self) -> Result<&str, Error> {
+        self.native_writer()
+            .map(|file| file.database().as_str())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Storage,
+                    "reliable_commands_unsupported",
+                    "reliable commands require the writable native .RR graph",
+                )
+            })
+    }
+
+    fn native_writer(&self) -> Option<&RustyRed> {
+        self.file
+            .as_ref()
+            .filter(|file| self.writable && self.graph.is_for_native_file(file))
+    }
+
+    /// Access the underlying engine for diagnostics and composition. Raw
+    /// resident reads can show an older materialization after a maintenance
+    /// failure. Use the fallible facade reads for current-state results.
     pub fn engine(&self) -> &RedCoreGraphStore {
         &self.graph
     }
@@ -257,6 +301,7 @@ impl Database {
     }
 
     pub fn stats(&self) -> Result<GraphStats, Error> {
+        self.require_current_graph()?;
         self.graph.stats().map_err(Error::from_storage)
     }
 
@@ -277,9 +322,12 @@ impl Database {
 
     /// Check the recovered graph. Does not rebuild indexes and does not write.
     pub fn verify(&self) -> Result<VerifyReport, Error> {
+        self.require_current_graph()?;
         self.graph.verify().map_err(Error::from_storage)
     }
 
+    /// Resident vector designation count for diagnostics. A degraded mirror
+    /// can still reflect an earlier revision.
     pub fn vector_designation_count(&self) -> usize {
         self.graph.vector_designations().len()
     }
@@ -322,6 +370,7 @@ impl Database {
         limit: usize,
         within: Option<&[String]>,
     ) -> Result<Vec<FullTextHit>, Error> {
+        self.require_current_graph()?;
         self.graph
             .fulltext_search(label, query, limit, within)
             .map_err(Error::from_storage)
@@ -368,6 +417,7 @@ impl Database {
 
     /// Read a file payload back from the manifest on `node_id`.
     pub fn read_file_node(&self, node_id: &str) -> Result<Vec<u8>, Error> {
+        self.require_current_graph()?;
         let node = self
             .graph
             .get_node(node_id)
@@ -400,7 +450,8 @@ impl Database {
     ///
     /// The walk and the rewrite happen under the file's writer claim, and the
     /// rewrite is refused, leaving the file as it was, if a commit lands in
-    /// between. A directory database or read-only handle is refused.
+    /// between or a [`DatabaseValue`] is live. A directory database or
+    /// read-only handle is refused.
     pub fn compact(&mut self) -> Result<CompactionReport, Error> {
         self.require_writable()?;
         let file = self.file.as_ref().ok_or_else(|| {
@@ -410,6 +461,9 @@ impl Database {
                 "only a native .RR file can be compacted",
             )
         })?;
+        file.store()
+            .check_compaction_readers()
+            .map_err(Error::from_storage)?;
         compact_committed_reachable(file.store().as_ref(), &CoreReachabilityCodec)
             .map(|report| report.compaction)
             .map_err(Error::from_storage)
@@ -428,7 +482,7 @@ impl Database {
 
     fn require_writable(&self) -> Result<(), Error> {
         if self.writable {
-            Ok(())
+            self.require_current_graph()
         } else {
             Err(Error::new(
                 ErrorKind::ReadOnly,
@@ -436,6 +490,12 @@ impl Database {
                 "this database was opened read-only",
             ))
         }
+    }
+
+    pub(crate) fn require_current_graph(&self) -> Result<(), Error> {
+        self.graph
+            .ensure_graph_mirror_usable()
+            .map_err(Error::from_storage)
     }
 }
 
@@ -463,13 +523,9 @@ fn directory_options() -> RedCoreOptions {
     file_options()
 }
 
-fn open_graph(
-    store: Arc<impl UnifiedChunkStore + 'static>,
-    options: &OpenOptions,
-) -> Result<RedCoreGraphStore, Error> {
-    let store: Arc<dyn UnifiedChunkStore> = store;
-    let mut graph = RedCoreGraphStore::open_with_chunk_store(store, file_options())
-        .map_err(Error::from_storage)?;
+fn open_graph(file: &RustyRed, options: &OpenOptions) -> Result<RedCoreGraphStore, Error> {
+    let mut graph =
+        RedCoreGraphStore::open_native_file(file, file_options()).map_err(Error::from_storage)?;
     graph.set_control_events(options.control_events);
     graph.set_keep_history(options.keep_history);
     Ok(graph)

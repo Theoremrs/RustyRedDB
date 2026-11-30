@@ -360,6 +360,13 @@ impl<'a> TailCursor<'a> {
 
     fn strings(&mut self, field: &str) -> GraphStoreResult<Vec<String>> {
         let count = usize::try_from(self.u32(field)?).expect("u32 fits usize");
+        // Each string requires a u32 length before any UTF-8 bytes.
+        if count > (self.bytes.len() - self.offset) / std::mem::size_of::<u32>() {
+            return Err(GraphStoreError::new(
+                "redcore_mutation_log_truncated",
+                format!("{field} does not fit in the remaining mutation log bytes"),
+            ));
+        }
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             values.push(self.string(field)?);

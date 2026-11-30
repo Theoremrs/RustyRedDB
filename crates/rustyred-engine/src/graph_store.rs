@@ -914,6 +914,67 @@ pub(crate) fn decode_redcore_history_root(
     Ok(RedCoreJournalState::from_bytes(bytes)?.history_root)
 }
 
+/// Resolve the current graph descriptors in the catalog recovered by a
+/// quiescent, read-only journal scan. The scan has verified direct named roots.
+#[cfg(unix)]
+pub(crate) fn pin_graph_snapshot(
+    store: Arc<dyn UnifiedChunkStore>,
+    catalog_address: Option<Hash>,
+    state_byte_limit: usize,
+    point_read_byte_limit: usize,
+) -> GraphStoreResult<Option<PinnedGraphHead>> {
+    let Some(catalog_address) = catalog_address else {
+        return Ok(None);
+    };
+    let catalog_bytes = store
+        .get_bounded(catalog_address, state_byte_limit)?
+        .ok_or_else(|| {
+            GraphStoreError::new("chunk_store_catalog_missing", "snapshot catalog is missing")
+        })?;
+    let catalog = RootCatalog::from_bytes(&catalog_bytes)?;
+    let graph_root = catalog.graph_root()?;
+    let Some(state_address) = catalog.get(ROOT_NAME_REDCORE) else {
+        if graph_root == Hash::of(&canonical_leaf_preimage(&[])?) {
+            return Ok(None);
+        }
+        return Err(GraphStoreError::new(
+            "redcore_journal_state_root_missing",
+            "snapshot catalog has no RedCore state for its non-empty graph",
+        ));
+    };
+    let state_bytes = store
+        .get_bounded(state_address, state_byte_limit)?
+        .ok_or_else(|| {
+            GraphStoreError::new(
+                "redcore_journal_state_missing",
+                "snapshot RedCore state is missing",
+            )
+        })?;
+    let state = RedCoreJournalState::from_bytes(&state_bytes)?;
+    if state.logical_tree.root != graph_root {
+        return Err(GraphStoreError::new(
+            "redcore_journal_graph_root_mismatch",
+            "snapshot catalog and RedCore logical graph roots differ",
+        ));
+    }
+    if !store.contains_address(state.payload_tree.root)? {
+        return Err(GraphStoreError::new(
+            "graph_tree_chunk_missing",
+            "snapshot payload tree root is missing",
+        ));
+    }
+    PinnedGraphHead::new(
+        store,
+        state.txn_id,
+        state.logical_commit,
+        state.pack_graph_version,
+        &state.logical_tree,
+        &state.payload_tree,
+        point_read_byte_limit,
+    )
+    .map(Some)
+}
+
 fn redcore_state_u32(value: usize, field: &str) -> GraphStoreResult<u32> {
     u32::try_from(value).map_err(|_| {
         GraphStoreError::new(
@@ -1029,6 +1090,13 @@ impl<'a> RedCoreStateDecoder<'a> {
             return Err(GraphStoreError::new(
                 "redcore_journal_state_count_limit",
                 format!("{field} {count} exceeds {MAX_REDCORE_STATE_DESIGNATIONS}"),
+            ));
+        }
+        // Each designation contains at least two u32 string lengths.
+        if count > self.rest().len() / 8 {
+            return Err(GraphStoreError::new(
+                "redcore_journal_state_truncated",
+                format!("{field} does not fit in the remaining state bytes"),
             ));
         }
         Ok(count)
@@ -1309,6 +1377,8 @@ pub struct RedCoreGraphStore {
     journal_precommit_compaction_reachable: Option<Vec<Hash>>,
     #[cfg(test)]
     journal_precommit_compaction_report: Option<crate::chunk_store::CompactionReport>,
+    #[cfg(feature = "test-fault-injection")]
+    inject_operation_mirror_failure: bool,
 }
 
 #[derive(Debug)]
@@ -1613,6 +1683,8 @@ impl RedCoreGraphStore {
             journal_precommit_compaction_reachable: None,
             #[cfg(test)]
             journal_precommit_compaction_report: None,
+            #[cfg(feature = "test-fault-injection")]
+            inject_operation_mirror_failure: false,
         }
     }
 
@@ -1745,6 +1817,14 @@ impl RedCoreGraphStore {
             fail_rollback,
         );
         Ok(())
+    }
+
+    /// Fail the next incremental command during resident mirror application,
+    /// after its native catalog barrier succeeds.
+    #[cfg(feature = "test-fault-injection")]
+    #[doc(hidden)]
+    pub fn inject_operation_mirror_failure_for_test(&mut self) {
+        self.inject_operation_mirror_failure = true;
     }
 
     pub fn put_cold_document_bytes(&self, body: &[u8]) -> GraphStoreResult<Option<String>> {
@@ -2911,11 +2991,13 @@ impl RedCoreGraphStore {
         writer.store().native_operation_catalog()
     }
 
-    fn ensure_graph_mirror_usable(&self) -> GraphStoreResult<()> {
+    /// Check that the resident graph can serve the current facade state.
+    #[doc(hidden)]
+    pub fn ensure_graph_mirror_usable(&self) -> GraphStoreResult<()> {
         if let Some(error) = &self.operation_mirror_failure {
             return Err(GraphStoreError::new(
                 "redcore_operation_reopen_required",
-                format!("an accepted command could not update the graph mirror ({error}). Reopen before making further changes"),
+                format!("an accepted command could not update the graph mirror ({error}). Reopen to recover current graph state"),
             ));
         }
         Ok(())
@@ -2999,7 +3081,8 @@ impl RedCoreGraphStore {
         PinnedGraphHead::new(
             self.chunk_store.get(),
             self.last_txn_id,
-            &pack.commit,
+            pack.commit.commit_hash,
+            pack.commit.graph_version,
             &pack.tree,
             payload_tree,
             point_read_byte_limit,
@@ -3595,6 +3678,15 @@ impl RedCoreGraphStore {
         {
             match mutation {
                 RedCoreMutation::NodeUpsert(node) => {
+                    #[cfg(feature = "test-fault-injection")]
+                    if operation.is_some()
+                        && std::mem::take(&mut self.inject_operation_mirror_failure)
+                    {
+                        return Err(GraphStoreError::new(
+                            "redcore_injected_operation_mirror_failure",
+                            "injected incremental operation mirror failure after catalog publication",
+                        ));
+                    }
                     self.store.apply_recovered_node_with_prepared(
                         node.clone(),
                         prepared.get_or_insert_with(BTreeMap::new),
@@ -5997,6 +6089,8 @@ impl RedCoreGraphStore {
             journal_precommit_compaction_reachable: None,
             #[cfg(test)]
             journal_precommit_compaction_report: None,
+            #[cfg(feature = "test-fault-injection")]
+            inject_operation_mirror_failure: false,
         }
     }
 

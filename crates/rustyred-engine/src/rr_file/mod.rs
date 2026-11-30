@@ -63,7 +63,10 @@ use std::sync::Arc;
 use theorem_surface_contracts::desktop::{DatabaseId, DeviceId, RrAccess, RrOwnership};
 
 use crate::chunk_store::{validate_catalog_root, ChunkStore, CommittedRoot, RootCatalog};
+#[cfg(unix)]
+use crate::file_lock::FileExt;
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
+use crate::graph_history::PinnedGraphHead;
 use crate::journal::{JournalChunkStore, JournalCommitPolicy, SyncStrategy, SystemSync};
 
 /// One open `.RR` database.
@@ -233,6 +236,68 @@ impl RustyRed {
         })
     }
 
+    /// Capture a graph point reader from an idle native `.RR` file.
+    /// On Unix the shared file lock covers header and journal validation.
+    /// The returned reader owns that same descriptor after the lock releases.
+    pub fn open_graph_snapshot(
+        path: impl AsRef<Path>,
+        state_byte_limit: usize,
+        point_read_byte_limit: usize,
+    ) -> GraphStoreResult<(DatabaseId, Option<PinnedGraphHead>)> {
+        #[cfg(unix)]
+        {
+            let path = path.as_ref().canonicalize().map_err(|error| {
+                let code = if error.kind() == std::io::ErrorKind::NotFound {
+                    "not_found"
+                } else {
+                    "rr_open_io"
+                };
+                GraphStoreError::new(code, format!("open {}: {error}", path.as_ref().display()))
+            })?;
+            let mut file = File::open(&path).map_err(|error| {
+                GraphStoreError::new("rr_open_io", format!("open {}: {error}", path.display()))
+            })?;
+            FileExt::try_lock_shared(&file).map_err(|error| {
+                let code = if error.kind() == std::io::ErrorKind::WouldBlock {
+                    "rr_writer_held"
+                } else {
+                    "rr_snapshot_lock_io"
+                };
+                GraphStoreError::new(
+                    code,
+                    format!("lock {} for snapshot: {error}", path.display()),
+                )
+            })?;
+            let header = read_header_from(&mut file, &path)?;
+            if !header.writable_by_this_build() {
+                return Err(GraphStoreError::new(
+                    "rr_capability_unsupported",
+                    format!(
+                        "snapshot reader does not support capability {}",
+                        header.capability_version()
+                    ),
+                ));
+            }
+            let (store, root) =
+                JournalChunkStore::open_quiescent_reader(&path, file, RR_HEADER_LEN)?;
+            let head = crate::graph_store::pin_graph_snapshot(
+                Arc::new(store),
+                root,
+                state_byte_limit,
+                point_read_byte_limit,
+            )?;
+            Ok((header.database().clone(), head))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, state_byte_limit, point_read_byte_limit);
+            Err(GraphStoreError::new(
+                "database_value_unsupported",
+                "native cold database values require Unix file locks",
+            ))
+        }
+    }
+
     /// This database's identity. Lives in the file, so it survives copy, move
     /// and rename.
     #[must_use]
@@ -355,6 +420,10 @@ fn read_header(path: &Path) -> GraphStoreResult<RrHeader> {
     let mut file = File::open(path).map_err(|error| {
         GraphStoreError::new("rr_open_io", format!("open {}: {error}", path.display()))
     })?;
+    read_header_from(&mut file, path)
+}
+
+fn read_header_from(file: &mut File, path: &Path) -> GraphStoreResult<RrHeader> {
     let mut block = vec![0_u8; RR_HEADER_LEN as usize];
     let mut filled = 0_usize;
     while filled < block.len() {

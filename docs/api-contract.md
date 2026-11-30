@@ -59,3 +59,29 @@ adapter retains this as `fold_commit_outcome_unknown`, distinct from known
 committed `committed_fold_maintenance_failed`. Reopen reconstructs the durable
 digest index; an already landed digest replays at its original position without
 appending a duplicate record.
+
+## Native retained values and reliable commands
+
+On a writable native file, `Database::value` captures the main graph's accepted transaction and immutable logical and payload tree descriptors. `get_node` and `get_edge` resolve a single key under a cumulative 4 MiB storage-read budget. An oversized lookup returns an error. Genesis has revision zero and no graph commit. A writer-captured value holds the file's writer claim and defers compaction, including on handles that prune history. Release the last clone to compact or reopen the writer. A cloned `DatabaseBasis` is sufficient for a retry. Capturing a value on an open writer reads no database-wide snapshot. Opening the native writer still performs the existing recovery of the resident graph.
+
+On Unix, `DatabaseValue::open_read_only(path)` captures a value without constructing the resident graph. The reader requires a quiescent writer during capture. It takes a shared lock, scans and checks the journal on that descriptor, releases the lock and retains the original inode. Later writers can append, prune and replace the file through compaction while the value reads its original records. A competing writer yields `rr_writer_held`. A torn tail yields an error and the reader leaves the file intact.
+
+Cold capture scans the physical journal and indexes at most 65,536 distinct chunks, including unreachable chunks. Exceeding that limit returns `chunk_store_snapshot_index_limit`. Journal validation processes one physical frame at a time under the existing frame limits and can hold multiple buffers. After the scan, capture reads at most 4 MiB each for the selected catalog and graph state. Each subsequent point lookup retains its 4 MiB cumulative budget. Cold-open latency grows with journal length. The ordinary `Database::open_read_only` interface retains its existing concurrent-reader semantics.
+
+`Database::commit_command` runs a trusted Rust `EmbeddedCommand` against the supplied basis. An operation ID has two exact UTF-8 components (producer namespace and key) scoped to the file's database ID. Each component and the command name allow 1–256 bytes. The request digest binds that identity, the expected basis, command name/version and the command's canonical argument digest. The reducer implementer must bind every effective input, including policy, time and seed when used, and change the version for incompatible semantics. Its evaluator can also be called on a retained value for a proposal. Engine preparation and the publication barrier occur on commit.
+
+One transition contains 1–128 node upserts with up to one MiB of compact JSON node data and one MiB of result bytes. An intent is an ordinary application record in the same batch. Only a successful local catalog barrier accepts the transition. The trusted caller owns any subsequent dispatch and its external outcome.
+
+| Result | Action |
+| --- | --- |
+| `Committed` | Save the original receipt, including its scoped ID, request digest, logical commit, transaction, result and local durability. |
+| `CommittedWithMaintenanceFailure` | The same receipt is durable. Reconcile the reported maintenance condition. A stale writer mirror requires reopen. |
+| `Rejected` | This invocation did not publish. Inspect its structured reason. A changed request uses a fresh identity. |
+| `Conflict` | A fresh request supplied a stale/foreign basis, the catalog comparison lost, or the key belongs to a different accepted request. |
+| `OutcomeUnknown` | Close the writer and values, reopen, and resolve the original ID before executing again. |
+
+If an accepted command fails to update the resident graph, current facade reads, new writes and compaction return `redcore_operation_reopen_required`. Previously captured values retain their original revisions. The infallible access-mode and diagnostic surfaces (`is_writable`, `vector_designation_count` and raw resident reads through `engine`) describe the open handle or its resident materialization.
+
+`lookup_operation` returns authoritative acceptance or absence on an exclusive native writer with a usable journal, including when the resident graph requires reopen. Readers and other backends return explicit errors. A same-ID retry checks its accepted digest **before** the expected basis. It returns the original receipt after later commits, reopen, history pruning or compaction. The index retains accepted keys and results for the life of this database history. Rejections allocate no receipt. Restoring an older file or independently forking a copy creates a different history and requires separate authority reconciliation. Browser, Node, hosted services and the physical-log adapter have separate qualification gates.
+
+The [parts example](../examples/parts-catalog/README.md) checks reservation, stock, intent and retry through the public interface.

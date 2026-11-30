@@ -799,7 +799,8 @@ impl PinnedGraphHead {
     pub(crate) fn new(
         store: Arc<dyn UnifiedChunkStore>,
         transaction: u64,
-        commit: &GraphCommit,
+        logical_commit: Hash,
+        graph_version: u64,
         logical_tree: &GraphProllyTree,
         payload_tree: &GraphProllyTree,
         point_read_byte_limit: usize,
@@ -808,10 +809,10 @@ impl PinnedGraphHead {
         Ok(Self {
             store,
             transaction,
-            logical_commit: commit.commit_hash,
+            logical_commit,
             logical_tree: logical_tree.clone(),
             payload_tree: payload_tree.clone(),
-            graph_version: commit.graph_version,
+            graph_version,
             point_read_byte_limit,
         })
     }
