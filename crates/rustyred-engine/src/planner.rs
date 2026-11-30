@@ -839,7 +839,7 @@ fn candidate_rows<G: GraphRead>(
     }
 
     if let Some(mut ids) = candidates {
-        ids.retain(|id| relation.contains_storage_id(id));
+        relation.retain_listed_ids(&mut ids);
         return Ok(ids);
     }
     if residual_only {
