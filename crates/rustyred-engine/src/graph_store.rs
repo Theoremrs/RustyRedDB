@@ -43,7 +43,10 @@ use crate::recovery_profile::RecoveryProfile;
 use crate::rr_file::RustyRed;
 use crate::state::stable_hash;
 use crate::tensor_derivation::TensorBlockPayloadStore;
-use crate::vector_eval::VectorSearchReceipt;
+use crate::vector_eval::{
+    FencedVectorSearchReceipt, VectorIndexFence, VectorSearchBackend, VectorSearchCoverage,
+    VectorSearchReceipt,
+};
 use crate::vector_payload::BUILTIN_VECTOR_PAYLOAD_PROPERTIES;
 #[cfg(test)]
 use crate::versioned_graph::hydrate_graph_snapshot_from_payload_index;
@@ -52,7 +55,7 @@ use crate::versioned_graph::{
     build_prolly_tree_from_entries, build_prolly_tree_incremental,
     canonical_content_object_preimage, canonical_edge_preimage, canonical_graph_payload_preimage,
     canonical_leaf_preimage, canonical_node_preimage, collect_tree_entries, compile_graph_pack,
-    compile_graph_pack_incremental_with_store, estimated_resident_edge_bytes,
+    compile_graph_pack_incremental_with_store, estimated_resident_edge_bytes, graph_payload_at,
     hydrate_in_memory_graph_from_payload_index_profiled, prolly_validation_selected,
     recovered_graph_pack_descriptor, retarget_graph_pack_version, update_graph_payload_index,
     CompiledGraphPack, GraphCompileOptions, GraphObjectKind, GraphPackManifest, GraphPayloadRecord,
@@ -96,8 +99,6 @@ use crate::graph::vector_pin::{
 #[cfg(feature = "redis-store")]
 use crate::graph::verify::ExpectedIndexes;
 pub use crate::graph::verify::{GraphRebuildReport, VerifyProblem, VerifyReport};
-#[cfg(test)]
-use crate::vector_eval::VectorSearchBackend;
 
 pub use crate::graph::capability::{
     GraphAtomic, GraphRead, GraphResidency, GraphSnapshotSource, GraphStore, GraphTtl,
@@ -2003,9 +2004,40 @@ impl RedCoreGraphStore {
         self.store.evict_node(id)
     }
 
-    fn readmit_node_residency(&mut self, node: NodeRecord) -> GraphStoreResult<()> {
-        let id = node.id.clone();
-        self.remove_cold_rollback_record(&id)?;
+    fn readmit_node_residency(&mut self, mut node: NodeRecord) -> GraphStoreResult<()> {
+        if node.id.trim().is_empty() {
+            return Err(GraphStoreError::empty_field("node.id"));
+        }
+        // A caller may read a cold node against an earlier graph while this
+        // owner accepts a retraction. The current payload root determines
+        // what can re-enter the live indexes at this graph cursor.
+        if let Some((pack, payload_tree)) = self.published_graph_descriptors()? {
+            if self.store.nodes.contains_key(&node.id) {
+                return Ok(());
+            }
+            let store = self.chunk_store.get();
+            let accepted = graph_payload_at(
+                store.as_chunk_store(),
+                &pack.tree,
+                payload_tree,
+                pack.commit.graph_version,
+                &format!("node/{}", node.id),
+            )?;
+            let Some(GraphPayloadRecord::Node(current)) = accepted else {
+                return Err(GraphStoreError::new(
+                    "redcore_cold_readmission_stale",
+                    "the current graph has no matching cold node",
+                ));
+            };
+            if current.tombstone || current.content_address()? != node.content_address()? {
+                return Err(GraphStoreError::new(
+                    "redcore_cold_readmission_stale",
+                    "the supplied cold node does not match the current live record",
+                ));
+            }
+            node = current;
+        }
+        self.remove_cold_rollback_record(&node.id)?;
         self.store.readmit_node(node)
     }
 
@@ -4693,6 +4725,7 @@ impl RedCoreGraphStore {
         query: &[f32],
         k: usize,
     ) -> GraphStoreResult<VectorSearchReceipt> {
+        self.ensure_graph_mirror_usable()?;
         self.store
             .vector_search_with_receipt(label, property_name, query, k)
     }
@@ -4706,8 +4739,97 @@ impl RedCoreGraphStore {
         candidates: &BTreeSet<String>,
         k: usize,
     ) -> GraphStoreResult<VectorSearchReceipt> {
+        self.ensure_graph_mirror_usable()?;
         self.store
             .vector_search_candidates_with_receipt(label, property, query, candidates, k)
+    }
+
+    /// Search a single designated live index. A retained fence requires the
+    /// same serving index, graph basis, and resident point set. Supplying a
+    /// caller-admitted set selects the existing exact candidate path.
+    pub fn vector_search_fenced(
+        &self,
+        label: &str,
+        property: &str,
+        query: &[f32],
+        k: usize,
+        candidates: Option<&BTreeSet<String>>,
+        expected: Option<VectorIndexFence>,
+    ) -> GraphStoreResult<FencedVectorSearchReceipt> {
+        self.ensure_graph_mirror_usable()?;
+        let index = self
+            .store
+            .vector_indexes
+            .get(&(label.to_owned(), property.to_owned()))
+            .ok_or_else(|| {
+                GraphStoreError::new(
+                    "missing_vector_index",
+                    "fenced search requires an existing vector designation",
+                )
+            })?;
+        let fence = VectorIndexFence {
+            graph_high_water: self.sync_cursor(),
+            generation: index.generation,
+            point_revision: index.point_revision,
+        };
+        if let Some(expected) = expected {
+            let refusal = if expected.generation != fence.generation {
+                Some((
+                    "vector_index_generation_changed",
+                    "the observed index generation has been replaced",
+                ))
+            } else if expected.graph_high_water.txn_id > fence.graph_high_water.txn_id {
+                Some((
+                    "vector_index_lag",
+                    "the index reader is behind the requested graph cursor",
+                ))
+            } else if expected.graph_high_water != fence.graph_high_water {
+                Some((
+                    "vector_index_basis_changed",
+                    "the graph cursor no longer matches the observed index",
+                ))
+            } else if expected.point_revision != fence.point_revision {
+                Some((
+                    "vector_index_residency_changed",
+                    "the index point set changed at the same graph cursor",
+                ))
+            } else {
+                None
+            };
+            if let Some((code, message)) = refusal {
+                let mut error = GraphStoreError::new(code, message);
+                error.cursor = Some(fence.graph_high_water);
+                return Err(error);
+            }
+        }
+        if query.len() != index.dimension || k == 0 || query.iter().any(|lane| !lane.is_finite()) {
+            return Err(GraphStoreError::new(
+                "invalid_fenced_vector_query",
+                "finite matching dimensions and positive k required",
+            ));
+        }
+        let cold_nodes = self.store.cold_nonresident_node_ids.len();
+        let (search, coverage) = match candidates {
+            Some(candidates) => (
+                index.search_candidates_with_receipt(query, candidates, k)?,
+                VectorSearchCoverage::CandidateSubset,
+            ),
+            None => (
+                index.search_with_receipt(query, k),
+                if cold_nodes == 0 {
+                    VectorSearchCoverage::DesignatedIndex
+                } else {
+                    VectorSearchCoverage::ResidentIndex
+                },
+            ),
+        };
+        Ok(FencedVectorSearchReceipt {
+            fence,
+            coverage,
+            cold_nodes,
+            approximate: search.work.backend == VectorSearchBackend::Turbovec,
+            search,
+        })
     }
 
     pub fn hybrid_search(
@@ -4720,6 +4842,7 @@ impl RedCoreGraphStore {
         max_hops: usize,
         alpha: f32,
     ) -> GraphStoreResult<Vec<(String, f32)>> {
+        self.ensure_graph_mirror_usable()?;
         self.require_fully_resident_edges("hybrid graph search")?;
         self.store
             .hybrid_search(label, property_name, query, k, graph_seeds, max_hops, alpha)
@@ -4735,6 +4858,7 @@ impl RedCoreGraphStore {
         max_hops: usize,
         config: &HybridScoringConfig,
     ) -> GraphStoreResult<Vec<(String, f32)>> {
+        self.ensure_graph_mirror_usable()?;
         self.require_fully_resident_edges("hybrid graph search")?;
         self.store.hybrid_search_with_config(
             label,

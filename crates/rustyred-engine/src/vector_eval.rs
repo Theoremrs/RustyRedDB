@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use theorem_surface_contracts::sync::SyncCursor;
 
 use crate::index_manifest::{
     IndexBackend, IndexBuildStatus, IndexCreatedBy, IndexKind, IndexManifest, IndexScope,
@@ -49,6 +50,41 @@ pub struct VectorSearchWork {
 pub struct VectorSearchReceipt {
     pub hits: Vec<(String, f32)>,
     pub work: VectorSearchWork,
+}
+
+/// Observation of a live native index. The graph cursor is durable. Index
+/// generations and point revisions are scoped to the observing process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct VectorIndexFence {
+    pub graph_high_water: SyncCursor,
+    pub(crate) generation: u64,
+    pub(crate) point_revision: u64,
+}
+
+impl VectorIndexFence {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// The population considered for result selection, separate from ANN recall.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorSearchCoverage {
+    DesignatedIndex,
+    ResidentIndex,
+    CandidateSubset,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FencedVectorSearchReceipt {
+    pub fence: VectorIndexFence,
+    pub coverage: VectorSearchCoverage,
+    /// Total cold graph nodes. Their vector membership is unknown to this index.
+    pub cold_nodes: usize,
+    /// True when TurboVec selected an approximate shortlist before reranking.
+    pub approximate: bool,
+    pub search: VectorSearchReceipt,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

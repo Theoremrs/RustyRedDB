@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -10,6 +11,11 @@ use crate::vector_eval::{VectorSearchBackend, VectorSearchReceipt, VectorSearchW
 
 const VECTOR_INDEX_BIT_WIDTH: usize = 4;
 pub const VECTOR_ACCELERATION_MIN_POINTS: usize = 64;
+
+fn next_index_generation() -> u64 {
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug)]
 pub struct VectorPoint {
@@ -131,6 +137,8 @@ pub struct VectorIndex {
     next_dense_id: u64,
     calibration_seed: u64,
     full_builds: usize,
+    pub(crate) generation: u64,
+    pub(crate) point_revision: u64,
     pub dimension: usize,
 }
 
@@ -162,6 +170,8 @@ impl Clone for VectorIndex {
             next_dense_id: self.next_dense_id,
             calibration_seed: self.calibration_seed,
             full_builds: self.full_builds,
+            generation: self.generation,
+            point_revision: self.point_revision,
             dimension: self.dimension,
         }
     }
@@ -189,6 +199,8 @@ impl VectorIndex {
             next_dense_id: 1,
             calibration_seed,
             full_builds: 0,
+            generation: next_index_generation(),
+            point_revision: 0,
             dimension,
         }
     }
@@ -208,6 +220,7 @@ impl VectorIndex {
     }
 
     fn upsert_point(&mut self, node_id: &str, point: VectorPoint) {
+        self.point_revision = self.point_revision.saturating_add(1);
         if let Some(&slot) = self.slot_by_node_id.get(node_id) {
             self.points[slot] = point;
             self.sync_resident_slot(slot);
@@ -226,6 +239,7 @@ impl VectorIndex {
             if let Some(index) = self.turbovec.as_mut() {
                 if index.add_with_ids(&padded, &[dense_id]).is_err() {
                     self.turbovec = None;
+                    self.generation = next_index_generation();
                 }
             }
         } else if self.points.len() >= VECTOR_ACCELERATION_MIN_POINTS {
@@ -237,6 +251,7 @@ impl VectorIndex {
         let Some(slot) = self.slot_by_node_id.remove(node_id) else {
             return;
         };
+        self.point_revision = self.point_revision.saturating_add(1);
         let dense_id = self.dense_id_by_slot[slot];
         if let Some(index) = self.turbovec.as_mut() {
             index.remove(dense_id);
@@ -268,6 +283,7 @@ impl VectorIndex {
         self.next_dense_id = self.next_dense_id.saturating_add(1);
         if index.add_with_ids(&padded, &[new_id]).is_err() {
             self.turbovec = None;
+            self.generation = next_index_generation();
             return;
         }
         self.dense_id_by_slot[slot] = new_id;
@@ -311,6 +327,7 @@ impl VectorIndex {
             return;
         }
         self.turbovec = Some(index);
+        self.generation = next_index_generation();
         self.full_builds = self.full_builds.saturating_add(1);
     }
 
