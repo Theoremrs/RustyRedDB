@@ -117,8 +117,10 @@ impl DatabaseValue {
     ///
     /// The scan checks journal frames with up to 64 MiB of stored and decoded
     /// payload each, plus 51 bytes of framing on disk. Validation may hold
-    /// multiple buffers and reads directly named roots during the scan. The
-    /// selected catalog and RedCore state then have a 4 MiB limit each when
+    /// multiple buffers and reads directly named roots during the scan.
+    /// Consecutive commits naming the same catalog share a check under this
+    /// lock. The last catalog and its named roots are checked before unlock.
+    /// The selected catalog and RedCore state then have a 4 MiB limit each when
     /// resolving the basis. Later reads use the captured descriptor while
     /// writers may append, prune history and compact.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, Error> {

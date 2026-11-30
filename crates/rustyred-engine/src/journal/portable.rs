@@ -4,7 +4,7 @@ use theorem_oplog::LogFile;
 
 use super::{
     ensure_address, journal_io, load_chunk_at_with_bounds, scan_complete_snapshot, HashMap,
-    MountDecodeBudget, RecordLocation, MAX_QUIESCENT_SNAPSHOT_CHUNKS,
+    MountDecodeBudget, RecordLocation, ScanMode, MAX_QUIESCENT_SNAPSHOT_CHUNKS,
 };
 use crate::chunk_store::{ChunkStore, CommitMeta, CommittedRoot};
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
@@ -39,7 +39,7 @@ impl PortableJournal {
             &mut source,
             length,
             offset,
-            MAX_QUIESCENT_SNAPSHOT_CHUNKS,
+            ScanMode::InventoryCheck,
             frames.min(MAX_QUIESCENT_SNAPSHOT_CHUNKS),
             Some(&mut decode),
         )?;
