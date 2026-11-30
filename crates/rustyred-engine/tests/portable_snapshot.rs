@@ -1,5 +1,5 @@
 use rustyred_thg_core::rr_file::{PortableSnapshotLimits, RustyRed, RR_HEADER_LEN};
-use rustyred_thg_core::NodeRecord;
+use rustyred_thg_core::{NodeRecord, RedCoreDurability, RedCoreGraphStore, RedCoreOptions};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use theorem_oplog::{LogFile, PhysicalLogError};
@@ -59,7 +59,15 @@ impl LogFile for ObservedLog {
 
 fn fixture(path: &std::path::Path) -> Vec<u8> {
     let database = RustyRed::create(path, &DeviceId::new("portable-fixture")).unwrap();
-    let mut graph = database.open_graph().unwrap();
+    let mut graph = RedCoreGraphStore::open_native_file(
+        &database,
+        RedCoreOptions {
+            durability: RedCoreDurability::AofAlways,
+            ..RedCoreOptions::default()
+        },
+    )
+    .unwrap();
+    graph.set_control_events(false);
     graph
         .upsert_node(NodeRecord::new(
             "note",
