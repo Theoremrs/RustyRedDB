@@ -4116,8 +4116,9 @@ mod tests {
 
     #[test]
     fn retained_root_codec_preserves_typed_descendants_in_a_native_file() {
-        use crate::chunk_store::ChunkStoreCatalog;
+        use crate::chunk_store::{ChunkStoreCatalog, RetainedChunkDeadline};
         use crate::rr_file::RustyRed;
+        use std::time::Duration;
         use theorem_surface_contracts::desktop::DeviceId;
 
         let directory = tempfile::tempdir().unwrap();
@@ -4149,6 +4150,15 @@ mod tests {
             )
             .unwrap()
             .catalog_root;
+        let retained_bytes = b"unpublished bytes held by a reader";
+        let retained = write_exact(store, retained_bytes);
+        let pin = store
+            .retain_chunk_until(
+                retained,
+                "snapshot-reader",
+                RetainedChunkDeadline::now() + Duration::from_secs(60),
+            )
+            .unwrap();
         let before = std::fs::read(&path).unwrap();
         assert_eq!(
             compact_committed_reachable(store, &CoreReachabilityCodec)
@@ -4169,6 +4179,23 @@ mod tests {
             BTreeSet::from([catalog, graph, owner, record, manifest, body,])
         );
         assert!(store.get(orphan).unwrap().is_none());
+        assert_eq!(
+            &*store
+                .read_retained_chunk(pin, "snapshot-reader", retained_bytes.len())
+                .unwrap(),
+            retained_bytes,
+        );
+        assert!(store
+            .release_retained_chunk(pin, "snapshot-reader")
+            .unwrap());
+        let after_release = super::compact_committed_reachable_with_retained_roots(
+            store,
+            &[sample_owner()],
+            super::PRODUCTION_REACHABILITY_LIMITS,
+        )
+        .unwrap();
+        assert_eq!(after_release.reachability, compacted.reachability);
+        assert!(store.get(retained).unwrap().is_none());
         drop(file);
 
         let reader = RustyRed::open_read_only(&path).unwrap();
