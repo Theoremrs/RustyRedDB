@@ -92,13 +92,17 @@ impl VectorPayloadPinGuard {
         Ok(())
     }
 
-    pub(crate) fn finish_after_publication(mut self) {
+    pub(crate) fn finish_after_publication(self) {
+        let _ = self.finish_after_publication_reporting();
+    }
+
+    pub(crate) fn finish_after_publication_reporting(mut self) -> GraphStoreResult<()> {
         // The graph/catalog root is already durable. Cleanup is therefore
-        // non-transactional: retain a failed component so Drop retries it,
-        // but never report an apparent transaction failure to the caller.
-        if self.release_all().is_ok() {
-            self.armed = false;
-        }
+        // non-transactional. Retain a failed component so Drop can retry while
+        // the caller can report maintenance separately from acceptance.
+        self.release_all()?;
+        self.armed = false;
+        Ok(())
     }
 
     pub(crate) fn into_receipts(mut self) -> Vec<VectorPayloadPinReceipt> {

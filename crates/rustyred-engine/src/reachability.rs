@@ -16,8 +16,10 @@ use crate::browser_storage::{
 };
 use crate::chunk_store::{
     ChunkStore, ChunkStoreCompaction, CompactionReport, RootCatalog, ROOT_NAME_DOCUMENTS,
-    ROOT_NAME_FULLTEXT, ROOT_NAME_GRAPH, ROOT_NAME_OBJECTS, ROOT_NAME_REDCORE,
+    ROOT_NAME_FULLTEXT, ROOT_NAME_GRAPH, ROOT_NAME_OBJECTS, ROOT_NAME_OPERATIONS,
+    ROOT_NAME_REDCORE,
 };
+use crate::command_receipt;
 use crate::doc_tree::{decode_doc_reachability, DocReachability};
 use crate::file_payload::{
     decode_file_manifest, FileManifestRef, FILE_CONTENT_MANIFEST_PROPERTY,
@@ -61,6 +63,8 @@ pub enum ReachabilityKind {
     HistoryIndexArchive,
     HistoryEntry,
     HistoryLegacy,
+    OperationIndex,
+    OperationReceipt,
     DocRoot,
     DocEntry,
     ObjectIndex,
@@ -89,6 +93,7 @@ impl ReachabilityKind {
                 | Self::HistoricalProlly
                 | Self::HistoryIndex
                 | Self::HistoryIndexArchive
+                | Self::OperationIndex
         )
     }
 }
@@ -561,11 +566,18 @@ struct PathNode {
 #[derive(Debug)]
 struct Pending {
     vector_designations: Arc<Vec<VectorDesignation>>,
+    // Graph chunks use their designation context. Receipts use the expected
+    // operation key, so two keys pointing at one address are checked separately.
     context: Hash,
     address: Hash,
     kind: ReachabilityKind,
     depth: usize,
     path: Arc<PathNode>,
+}
+
+enum TraversalChildren {
+    Ordinary(Vec<ReachabilityChild>),
+    OperationReceipts(Vec<(ReachabilityChild, Hash)>),
 }
 
 /// Walk every chunk reachable from the store's current durable catalog.
@@ -673,7 +685,15 @@ fn walk_committed_reachable_impl(
             ));
         }
 
-        let bytes = load_exact(store, pending.address)?;
+        let bytes = match pending.kind {
+            ReachabilityKind::OperationIndex => {
+                command_receipt::load_index_bytes(store, pending.address)?
+            }
+            ReachabilityKind::OperationReceipt => {
+                command_receipt::load_operation_bytes(store, pending.address)?
+            }
+            _ => load_exact(store, pending.address)?,
+        };
         // Payload interpretation follows the recorded revision, including
         // designations subsequently removed or changed in the live graph.
         let child_designations = match pending.kind {
@@ -688,13 +708,20 @@ fn walk_committed_reachable_impl(
             _ => Arc::clone(&pending.vector_designations),
         };
         let child_context = designation_context(&child_designations)?;
-        let children = decode_children(
-            codec,
-            pending.kind,
-            pending.address,
-            &bytes,
-            &pending.vector_designations,
-        )?;
+        let children = match pending.kind {
+            ReachabilityKind::OperationIndex => operation_index_children(pending.address, &bytes)?,
+            ReachabilityKind::OperationReceipt => {
+                command_receipt::validate_operation(pending.address, &bytes, pending.context)?;
+                TraversalChildren::Ordinary(Vec::new())
+            }
+            _ => TraversalChildren::Ordinary(decode_children(
+                codec,
+                pending.kind,
+                pending.address,
+                &bytes,
+                &pending.vector_designations,
+            )?),
+        };
 
         observer(pending.kind, pending.address, &bytes)?;
 
@@ -702,7 +729,7 @@ fn walk_committed_reachable_impl(
         reachable.insert(pending.address);
         max_depth = max_depth.max(pending.depth);
 
-        for child in children {
+        let mut enqueue = |child, context| {
             enqueue_child(
                 child,
                 &pending,
@@ -711,8 +738,20 @@ fn walk_committed_reachable_impl(
                 &mut queue,
                 &mut scheduled,
                 Arc::clone(&child_designations),
-                child_context,
-            )?;
+                context,
+            )
+        };
+        match children {
+            TraversalChildren::Ordinary(children) => {
+                for child in children {
+                    enqueue(child, child_context)?;
+                }
+            }
+            TraversalChildren::OperationReceipts(children) => {
+                for (child, key) in children {
+                    enqueue(child, key)?;
+                }
+            }
         }
     }
 
@@ -786,6 +825,12 @@ fn decode_children(
         }
         ReachabilityKind::HistoryIndexArchive => {
             decode_prolly_children(address, bytes, ReachabilityKind::HistoryIndexArchive)
+        }
+        ReachabilityKind::OperationIndex | ReachabilityKind::OperationReceipt => {
+            Err(GraphStoreError::new(
+                "reachability_operation_context_missing",
+                "operation traversal requires the operation index key context",
+            ))
         }
         ReachabilityKind::HistoryRoot => {
             let root = GraphHistoryRoot::from_bytes(address, bytes)?;
@@ -909,6 +954,7 @@ const REGISTERED_ROOT_DECODERS: &[(&str, ReachabilityKind)] = &[
     (ROOT_NAME_OBJECTS, ReachabilityKind::ObjectIndex),
     (ROOT_NAME_BROWSER, ReachabilityKind::BrowserRoot),
     (ROOT_NAME_FULLTEXT, ReachabilityKind::FullTextRoot),
+    (ROOT_NAME_OPERATIONS, ReachabilityKind::OperationIndex),
 ];
 
 fn registered_root_decoder(name: &str) -> Option<ReachabilityKind> {
@@ -979,6 +1025,31 @@ fn decode_prolly_children(
                 .map(|entry| ReachabilityChild::new(entry.object_hash, entry_kind))
                 .collect())
         }
+    }
+}
+
+fn operation_index_children(address: Hash, bytes: &[u8]) -> GraphStoreResult<TraversalChildren> {
+    let node = decode_canonical_tree_node(address, bytes)?;
+    command_receipt::validate_index_node(&node)?;
+    match node {
+        StoredProllyNode::Parent(children) => Ok(TraversalChildren::Ordinary(
+            children
+                .into_iter()
+                .map(|child| ReachabilityChild::new(child.hash, ReachabilityKind::OperationIndex))
+                .collect(),
+        )),
+        StoredProllyNode::Leaf(entries) => Ok(TraversalChildren::OperationReceipts(
+            entries
+                .into_iter()
+                .map(|entry| {
+                    let child = ReachabilityChild::new(
+                        entry.object_hash,
+                        ReachabilityKind::OperationReceipt,
+                    );
+                    Ok((child, Hash::parse_prefixed(&entry.key)?))
+                })
+                .collect::<GraphStoreResult<_>>()?,
+        )),
     }
 }
 

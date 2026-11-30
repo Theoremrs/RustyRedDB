@@ -14,8 +14,10 @@ use web_time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::chunk_store::ChunkStoreCompaction;
 use crate::chunk_store::{
     validate_catalog_root, ChunkPublicationWindow, ChunkStore, ChunkStoreCatalog, CommitMeta,
-    MemChunkStore, ROOT_NAME_FULLTEXT, ROOT_NAME_GRAPH, ROOT_NAME_REDCORE,
+    MemChunkStore, RootCatalog, ROOT_NAME_FULLTEXT, ROOT_NAME_GRAPH, ROOT_NAME_OPERATIONS,
+    ROOT_NAME_REDCORE,
 };
+use crate::command_receipt::{self, OperationPublication};
 use crate::events::{control_events_from_projections, NodeMutationProjection, CONTROL_EVENT_LABEL};
 use crate::file_lock::FileExt;
 #[cfg(feature = "tantivy")]
@@ -24,7 +26,7 @@ use crate::fulltext_store::FullTextStore;
 use crate::graph_history::{
     append_history, load_history_root, restart_history, GraphCommitMetadata,
     GraphCommitPublication, GraphCommitReceipt, GraphHistoryEntry, GraphRevisionRoots,
-    PinnedGraphHistory,
+    PinnedGraphHead, PinnedGraphHistory,
 };
 use crate::hash::Hash;
 use crate::hooks::{
@@ -32,11 +34,12 @@ use crate::hooks::{
     MutationEdgeContext, MutationEdgeRecordContext, MutationEdgeTransition, MutationEvent,
     MutationKind, MutationNodeContext, MutationNodeTransition, MutationScopeContext,
 };
-use crate::journal::{JournalChunkStore, JournalCommitPolicy};
+use crate::journal::{JournalChunkStore, JournalCommitPolicy, JournalGraphWriterClaim};
 use crate::mutation_log::{self, genesis_sync_root, MutationLog};
 use crate::object_store::{safe_filename, DiskObjectStore, StagedRawPayload, UnifiedChunkStore};
 use crate::ordered::{OrderedDesignation, OrderedIndex};
 use crate::recovery_profile::RecoveryProfile;
+use crate::rr_file::RustyRed;
 use crate::state::stable_hash;
 use crate::tensor_derivation::TensorBlockPayloadStore;
 use crate::vector_eval::VectorSearchReceipt;
@@ -59,6 +62,7 @@ use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use theorem_surface_contracts::sync::{ChangesSince, MutationLogEntry, SyncCursor};
 
+pub use crate::command_receipt::{StoredOperation, MAX_OPERATION_RESULT_BYTES};
 pub use crate::graph::error::{GraphStoreError, GraphStoreResult};
 pub use crate::graph::in_memory::InMemoryGraphStore;
 pub use crate::graph::mutation::{
@@ -1238,6 +1242,10 @@ pub struct RedCoreGraphStore {
     /// Typed durable handle retained only for journal recovery, diagnostics,
     /// and fault-injection tests. Payload lenses use `chunk_store` above.
     journal: Option<Arc<JournalChunkStore>>,
+    journal_graph_writer: Option<JournalGraphWriterClaim>,
+    native_operation_authority: bool,
+    catalog_graph_state: Option<Hash>,
+    operation_mirror_failure: Option<GraphStoreError>,
     current_pack: Option<CompiledGraphPack>,
     payload_tree: Option<GraphProllyTree>,
     historical_node_tree: Option<GraphProllyTree>,
@@ -1330,6 +1338,12 @@ struct RedCoreCommitPlan {
     acquired_vector_pin_receipts: Vec<VectorPayloadPinReceipt>,
     writes: Vec<GraphWriteResult>,
     pending_events: Vec<PendingHookEvent>,
+}
+
+#[derive(Default)]
+struct JournalCommitOptions<'a> {
+    metadata: Option<&'a GraphCommitMetadata>,
+    operation: Option<&'a mut OperationPublication>,
 }
 
 fn property_hashes(properties: &Value) -> GraphStoreResult<BTreeMap<String, String>> {
@@ -1548,6 +1562,10 @@ impl RedCoreGraphStore {
             chunk_store: UnifiedChunkStoreHandle::new(chunks),
             injected_chunk_store: false,
             journal: None,
+            journal_graph_writer: None,
+            native_operation_authority: false,
+            catalog_graph_state: None,
+            operation_mirror_failure: None,
             current_pack: None,
             payload_tree: None,
             historical_node_tree: None,
@@ -2082,6 +2100,7 @@ impl RedCoreGraphStore {
     }
 
     pub fn prepare_batch(&self, batch: GraphMutationBatch) -> GraphStoreResult<PreparedGraphBatch> {
+        self.ensure_graph_mirror_usable()?;
         let base = self.sync_cursor();
         if batch
             .expected_root
@@ -2112,7 +2131,7 @@ impl RedCoreGraphStore {
         &mut self,
         prepared: PreparedGraphBatch,
     ) -> GraphStoreResult<GraphTransaction> {
-        self.commit_prepared_batch_internal(prepared, None, true, None)
+        self.commit_prepared_batch_internal(prepared, None, true, None, None)
     }
 
     pub fn commit_prepared_batch_with_metadata(
@@ -2121,7 +2140,7 @@ impl RedCoreGraphStore {
         metadata: GraphCommitMetadata,
     ) -> GraphStoreResult<GraphCommitReceipt> {
         let transaction =
-            self.commit_prepared_batch_internal(prepared, None, true, Some(&metadata))?;
+            self.commit_prepared_batch_internal(prepared, None, true, Some(&metadata), None)?;
         let commit = self
             .current_pack
             .as_ref()
@@ -2226,6 +2245,7 @@ impl RedCoreGraphStore {
         label: &str,
         fields: &[(&str, f32)],
     ) -> GraphStoreResult<()> {
+        self.ensure_graph_mirror_usable()?;
         if self.fulltext.designate(label, fields, &self.store.nodes)? {
             self.publish_fulltext()?;
         }
@@ -2258,6 +2278,7 @@ impl RedCoreGraphStore {
 
     /// Commit the full-text root alone, at the current graph transaction.
     fn publish_fulltext(&mut self) -> GraphStoreResult<()> {
+        self.ensure_graph_mirror_usable()?;
         let txn_id = self.last_txn_id;
         let backend = self.chunk_store.get();
         let publication = ChunkPublicationWindow::new(
@@ -2422,6 +2443,7 @@ impl RedCoreGraphStore {
     }
 
     pub fn changes_since(&self, since: &SyncCursor) -> GraphStoreResult<ChangesSince> {
+        self.ensure_graph_mirror_usable()?;
         Ok(mutation_log::changes_since(
             &self.mutation_log,
             &self.sync_parent_by_root,
@@ -2754,7 +2776,7 @@ impl RedCoreGraphStore {
         let batch = GraphMutationBatch::new([GraphMutation::NodeUpsert(node)]);
         let prepared = self.prepare_batch(batch)?;
         check(self, prepared.batch())?;
-        self.commit_prepared_batch_internal(prepared, None, true, metadata)?
+        self.commit_prepared_batch_internal(prepared, None, true, metadata, None)?
             .writes
             .into_iter()
             .next()
@@ -2774,6 +2796,129 @@ impl RedCoreGraphStore {
         batch: GraphMutationBatch,
     ) -> GraphStoreResult<GraphTransaction> {
         self.commit_batch_internal(batch, None, true, None)
+    }
+
+    /// Resolve a scoped operation key from the currently accepted native catalog.
+    /// `None` is authoritative only on the exclusively mounted writable `.RR`
+    /// handle. A poisoned or unreadable journal returns its storage error.
+    pub fn lookup_committed_operation(
+        &self,
+        key: Hash,
+    ) -> GraphStoreResult<Option<StoredOperation>> {
+        let Some((_, catalog)) = self.operation_catalog()? else {
+            return Ok(None);
+        };
+        let Some(root) = catalog.get(ROOT_NAME_OPERATIONS) else {
+            return Ok(None);
+        };
+        let backend = self.chunk_store.get();
+        let (_, receipt) = command_receipt::lookup_operation(backend.as_chunk_store(), root, key)?;
+        Ok(receipt)
+    }
+
+    /// Publish a nonempty node-upsert batch and its bounded result in one
+    /// native `.RR` catalog commit. Resolve matching retries before validating
+    /// a new batch or its expected root. The exclusive borrow serializes the
+    /// check and publication with every operation on this graph writer.
+    pub fn commit_operation(
+        &mut self,
+        key: Hash,
+        digest: Hash,
+        result: Vec<u8>,
+        batch: GraphMutationBatch,
+    ) -> GraphStoreResult<StoredOperation> {
+        let accepted_catalog = self.operation_catalog()?;
+        let backend = self.chunk_store.get();
+        let index_root = accepted_catalog
+            .as_ref()
+            .and_then(|(_, catalog)| catalog.get(ROOT_NAME_OPERATIONS));
+        let prior_index = if let Some(root) = index_root {
+            match command_receipt::lookup_operation(backend.as_chunk_store(), root, key)? {
+                (index, None) => Some(index),
+                (_, Some(stored)) if stored.request_digest == digest => return Ok(stored),
+                (_, Some(_)) => {
+                    return Err(GraphStoreError::new(
+                        "redcore_operation_conflict",
+                        "the operation key was already accepted for a different request digest",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let graph_state = accepted_catalog
+            .as_ref()
+            .and_then(|(_, catalog)| catalog.get(ROOT_NAME_REDCORE));
+        if graph_state != self.catalog_graph_state {
+            return Err(GraphStoreError::new(
+                "redcore_operation_reopen_required",
+                "accepted native graph state advanced outside this writer. Reopen before making further changes",
+            ));
+        }
+        if result.len() > MAX_OPERATION_RESULT_BYTES {
+            return Err(command_receipt::result_too_large());
+        }
+        let prepared = self.prepare_batch(batch)?;
+        if prepared.batch.mutations.is_empty()
+            || !prepared
+                .batch
+                .mutations
+                .iter()
+                .all(|mutation| matches!(mutation, GraphMutation::NodeUpsert(_)))
+        {
+            return Err(GraphStoreError::new(
+                "redcore_operation_unsupported",
+                "native command publication requires a nonempty node-upsert batch",
+            ));
+        }
+
+        let mut operation = OperationPublication {
+            key,
+            request_digest: digest,
+            result,
+            prior_index,
+            prior_catalog: accepted_catalog.map(|(address, _)| address),
+            accepted: None,
+        };
+        let outcome =
+            self.commit_prepared_batch_internal(prepared, None, true, None, Some(&mut operation));
+        if let Some(mut receipt) = operation.accepted {
+            if let Err(error) = outcome {
+                self.operation_mirror_failure = Some(error.clone());
+                receipt.maintenance_failure = Some(error);
+            }
+            return Ok(receipt);
+        }
+        outcome?;
+        Err(GraphStoreError::new(
+            "redcore_operation_integrity",
+            "successful command publication has no accepted receipt",
+        ))
+    }
+
+    fn operation_catalog(&self) -> GraphStoreResult<Option<(Hash, RootCatalog)>> {
+        let writer = self
+            .journal_graph_writer
+            .as_ref()
+            .filter(|_| self.native_operation_authority)
+            .ok_or_else(|| {
+                GraphStoreError::new(
+                    "redcore_operation_unsupported",
+                    "durable operations require an exclusively mounted writable native .RR graph",
+                )
+            })?;
+        writer.store().native_operation_catalog()
+    }
+
+    fn ensure_graph_mirror_usable(&self) -> GraphStoreResult<()> {
+        if let Some(error) = &self.operation_mirror_failure {
+            return Err(GraphStoreError::new(
+                "redcore_operation_reopen_required",
+                format!("an accepted command could not update the graph mirror ({error}). Reopen before making further changes"),
+            ));
+        }
+        Ok(())
     }
 
     pub fn commit_batch_with_metadata(
@@ -2841,10 +2986,45 @@ impl RedCoreGraphStore {
         PinnedGraphHistory::new(self.chunk_store.get(), self.history_root, roots)
     }
 
-    fn revision_roots(&self) -> GraphStoreResult<Option<GraphRevisionRoots>> {
+    /// Capture the current root descriptors for bounded point reads. Copies
+    /// fixed-size descriptors and shares the store. The caller must protect
+    /// the underlying chunks from reclamation.
+    pub fn pin_graph_head(
+        &self,
+        point_read_byte_limit: usize,
+    ) -> GraphStoreResult<Option<PinnedGraphHead>> {
+        let Some((pack, payload_tree)) = self.published_graph_descriptors()? else {
+            return Ok(None);
+        };
+        PinnedGraphHead::new(
+            self.chunk_store.get(),
+            self.last_txn_id,
+            &pack.commit,
+            &pack.tree,
+            payload_tree,
+            point_read_byte_limit,
+        )
+        .map(Some)
+    }
+
+    fn published_graph_descriptors(
+        &self,
+    ) -> GraphStoreResult<Option<(&CompiledGraphPack, &GraphProllyTree)>> {
+        self.ensure_graph_mirror_usable()?;
         match (&self.current_pack, &self.payload_tree) {
             (None, None) => Ok(None),
-            (Some(pack), Some(payload_tree)) => Ok(Some(GraphRevisionRoots {
+            (Some(pack), Some(payload_tree)) => Ok(Some((pack, payload_tree))),
+            _ => Err(GraphStoreError::new(
+                "graph_history_integrity",
+                "graph root descriptors are incomplete",
+            )),
+        }
+    }
+
+    fn revision_roots(&self) -> GraphStoreResult<Option<GraphRevisionRoots>> {
+        Ok(self
+            .published_graph_descriptors()?
+            .map(|(pack, payload_tree)| GraphRevisionRoots {
                 transaction: self.last_txn_id,
                 graph_version: pack.commit.graph_version,
                 logical_commit: pack.commit.commit_hash,
@@ -2854,12 +3034,7 @@ impl RedCoreGraphStore {
                 historical_node_history_complete: self.store.historical_node_history_complete,
                 vector_designations: self.store.vector_designations(),
                 ordered_designations: self.store.ordered_designations(),
-            })),
-            _ => Err(GraphStoreError::new(
-                "graph_history_integrity",
-                "graph root descriptors are incomplete",
-            )),
-        }
+            }))
     }
 
     fn commit_batch_internal(
@@ -2875,6 +3050,7 @@ impl RedCoreGraphStore {
             vector_designation,
             allow_incremental,
             metadata,
+            None,
         )
     }
 
@@ -2884,7 +3060,9 @@ impl RedCoreGraphStore {
         vector_designation: Option<VectorDesignation>,
         allow_incremental: bool,
         metadata: Option<&GraphCommitMetadata>,
+        mut operation: Option<&mut OperationPublication>,
     ) -> GraphStoreResult<GraphTransaction> {
+        self.ensure_graph_mirror_usable()?;
         let current = self.sync_cursor();
         if !Arc::ptr_eq(&prepared.writer, &self.preparation_identity) {
             return Err(GraphStoreError::new(
@@ -2967,7 +3145,7 @@ impl RedCoreGraphStore {
             && self.can_commit_incrementally(txn_id, &batch)
         {
             GRAPH_DELTA_COMMIT_PUBLICATIONS.fetch_add(1, Ordering::Relaxed);
-            return self.commit_batch_incremental(txn_id, batch, metadata);
+            return self.commit_batch_incremental(txn_id, batch, metadata, operation);
         }
         GRAPH_STAGED_COMMIT_PUBLICATIONS.fetch_add(1, Ordering::Relaxed);
         let mut staged = self.store.clone();
@@ -3254,7 +3432,10 @@ impl RedCoreGraphStore {
             &staged,
             durable_mutation,
             &pending_events,
-            metadata,
+            JournalCommitOptions {
+                metadata,
+                operation: operation.as_deref_mut(),
+            },
         ) {
             Ok(published) => published,
             Err(publish_error) => {
@@ -3279,7 +3460,7 @@ impl RedCoreGraphStore {
         }
         // The catalog/root barrier above is the publication point. Releasing
         // before it would reopen the payload-vs-GC deletion window.
-        vector_pins.finish_after_publication();
+        finish_vector_pins(vector_pins, operation);
         self.record_committed_redcore_mutations(&committed_mutations);
         self.remove_superseded_cold_rollback_records(&committed_mutations);
 
@@ -3373,6 +3554,7 @@ impl RedCoreGraphStore {
         txn_id: u64,
         batch: GraphMutationBatch,
         metadata: Option<&GraphCommitMetadata>,
+        mut operation: Option<&mut OperationPublication>,
     ) -> GraphStoreResult<GraphTransaction> {
         let emit_hooks = true;
         let RedCoreCommitPlan {
@@ -3386,12 +3568,16 @@ impl RedCoreGraphStore {
         } = self.prepare_commit_plan(batch, emit_hooks)?;
         let mut vector_pins = VectorPayloadPinGuard::new(self.store.vector_payload_store_handle());
         vector_pins.extend(acquired_vector_pin_receipts);
-        if let Err(publish_error) = self.persist_delta_before_publish(
+        if let Err(publish_error) = self.persist_journal_commit(
             txn_id,
             graph_version,
-            durable_mutation,
+            None,
+            &durable_mutation,
             &pending_events,
-            metadata,
+            JournalCommitOptions {
+                metadata,
+                operation: operation.as_deref_mut(),
+            },
         ) {
             return match vector_pins.cancel() {
                 Ok(()) => Err(publish_error),
@@ -3440,7 +3626,7 @@ impl RedCoreGraphStore {
         if self.journal.is_some() {
             self.snapshot_txn_id = txn_id;
         }
-        vector_pins.finish_after_publication();
+        finish_vector_pins(vector_pins, operation);
         self.record_committed_redcore_mutations(&publish_mutations);
         self.remove_superseded_cold_rollback_records(&publish_mutations);
         self.finish_mutation_log(&pending_events, txn_id);
@@ -3848,7 +4034,7 @@ impl RedCoreGraphStore {
         check(self, prepared.batch())?;
         let committed = prepared.batch().clone();
         let transaction =
-            self.commit_prepared_batch_internal(prepared, None, false, metadata.as_ref())?;
+            self.commit_prepared_batch_internal(prepared, None, false, metadata.as_ref(), None)?;
         Ok((transaction, committed))
     }
 
@@ -4084,6 +4270,7 @@ impl RedCoreGraphStore {
     }
 
     pub fn rebuild_indexes(&mut self) -> GraphStoreResult<GraphRebuildReport> {
+        self.ensure_graph_mirror_usable()?;
         self.require_fully_resident_edges("index rebuild")?;
         self.store.rebuild_indexes()
     }
@@ -4144,7 +4331,7 @@ impl RedCoreGraphStore {
             &staged,
             durable_mutation,
             &[],
-            None,
+            JournalCommitOptions::default(),
         ) {
             Ok(published) => published,
             Err(publish_error) => {
@@ -4277,7 +4464,7 @@ impl RedCoreGraphStore {
             &staged,
             RedCoreMutation::VectorDesignationClear(designation),
             &[],
-            None,
+            JournalCommitOptions::default(),
         )?;
         self.store = staged;
         self.last_txn_id = durable_last_txn_id;
@@ -4317,7 +4504,7 @@ impl RedCoreGraphStore {
             &staged,
             RedCoreMutation::OrderedDesignation(designation),
             &[],
-            None,
+            JournalCommitOptions::default(),
         )?;
         self.store = staged;
         self.last_txn_id = durable_last_txn_id;
@@ -4364,7 +4551,7 @@ impl RedCoreGraphStore {
             &staged,
             RedCoreMutation::OrderedDesignationClear(designation),
             &[],
-            None,
+            JournalCommitOptions::default(),
         )?;
         self.store = staged;
         self.last_txn_id = durable_last_txn_id;
@@ -4470,7 +4657,7 @@ impl RedCoreGraphStore {
                     Some(&staged),
                     &RedCoreMutation::Batch(Vec::new()),
                     &[],
-                    None,
+                    JournalCommitOptions::default(),
                 )?;
             }
         }
@@ -4539,6 +4726,7 @@ impl RedCoreGraphStore {
             )
         })?;
         let state = RedCoreJournalState::from_bytes(&state_bytes)?;
+        self.catalog_graph_state = Some(state_address);
         let journal_bytes = self.durable_log_len()?;
         self.recovery_profile.capture(
             "journal_replay",
@@ -4979,6 +5167,7 @@ impl RedCoreGraphStore {
         publication.finish_after_publication();
 
         self.current_pack = Some(pack);
+        self.catalog_graph_state = Some(state_address);
         self.payload_tree = Some(payload_tree);
         self.historical_node_tree = Some(historical_node_tree);
         self.snapshot_txn_id = txn_id;
@@ -5226,7 +5415,7 @@ impl RedCoreGraphStore {
         staged: &InMemoryGraphStore,
         mutation: RedCoreMutation,
         pending_events: &[PendingHookEvent],
-        metadata: Option<&GraphCommitMetadata>,
+        options: JournalCommitOptions<'_>,
     ) -> GraphStoreResult<(Option<u64>, u64)> {
         self.persist_journal_commit(
             txn_id,
@@ -5234,27 +5423,9 @@ impl RedCoreGraphStore {
             Some(staged),
             &mutation,
             pending_events,
-            metadata,
+            options,
         )?;
         Ok((self.journal.as_ref().map(|_| txn_id), txn_id))
-    }
-
-    fn persist_delta_before_publish(
-        &mut self,
-        txn_id: u64,
-        graph_version: u64,
-        mutation: RedCoreMutation,
-        pending_events: &[PendingHookEvent],
-        metadata: Option<&GraphCommitMetadata>,
-    ) -> GraphStoreResult<()> {
-        self.persist_journal_commit(
-            txn_id,
-            graph_version,
-            None,
-            &mutation,
-            pending_events,
-            metadata,
-        )
     }
 
     fn persist_journal_commit(
@@ -5264,8 +5435,12 @@ impl RedCoreGraphStore {
         staged: Option<&InMemoryGraphStore>,
         mutation: &RedCoreMutation,
         pending_events: &[PendingHookEvent],
-        metadata: Option<&GraphCommitMetadata>,
+        JournalCommitOptions {
+            metadata,
+            operation,
+        }: JournalCommitOptions<'_>,
     ) -> GraphStoreResult<()> {
+        self.ensure_graph_mirror_usable()?;
         let backend = self.chunk_store.get();
         let metadata = metadata.cloned().unwrap_or_else(|| GraphCommitMetadata {
             author: "rustyred".into(),
@@ -5526,6 +5701,10 @@ impl RedCoreGraphStore {
         let state_bytes = state.to_bytes()?;
         let state_address = Hash::of(&state_bytes);
         publication.write(&[(state_address, state_bytes.as_slice())])?;
+        let operation_root = operation
+            .as_ref()
+            .map(|op| op.stage(&publication, next_pack.commit.commit_hash, txn_id))
+            .transpose()?;
 
         #[cfg(test)]
         if let Some(journal) = &self.journal {
@@ -5567,24 +5746,34 @@ impl RedCoreGraphStore {
         if let Some(staged) = &fulltext {
             roots.insert(ROOT_NAME_FULLTEXT.to_string(), Some(staged.root));
         }
-        if let Err(error) = backend.commit_catalog_updates(
-            &roots,
-            CommitMeta {
-                // The catalog implementation derives the physical parent
-                // while holding the same lock used for the named-root merge.
-                parents: Vec::new(),
-                author: "rustyred".to_string(),
-                message: format!("publish RedCore transaction {txn_id}"),
-                timestamp_unix_ms: unix_ms(),
-                graph_version,
-            },
-        ) {
+        if let Some(root) = operation_root {
+            roots.insert(ROOT_NAME_OPERATIONS.to_string(), Some(root));
+        }
+        // The catalog implementation derives the physical parent while holding
+        // the same lock used for the named-root merge and optional comparison.
+        let meta = CommitMeta {
+            parents: Vec::new(),
+            author: "rustyred".to_string(),
+            message: format!("publish RedCore transaction {txn_id}"),
+            timestamp_unix_ms: unix_ms(),
+            graph_version,
+        };
+        let published = match &operation {
+            Some(op) => backend.commit_catalog_updates_if_root(op.prior_catalog, &roots, meta),
+            None => backend.commit_catalog_updates(&roots, meta),
+        };
+        if let Err(error) = published {
             if fulltext.is_some() {
                 let _ = self.fulltext.rebuild(&self.store.nodes);
             }
             return Err(error);
         }
-        publication.finish_after_publication();
+        if let Some(operation) = operation {
+            let receipt = operation.accept(next_pack.commit.commit_hash, txn_id);
+            receipt.maintenance_failure = publication.finish_after_publication_reporting().err();
+        } else {
+            publication.finish_after_publication();
+        }
         if let Some(staged) = fulltext {
             self.fulltext.published(staged);
         }
@@ -5594,6 +5783,7 @@ impl RedCoreGraphStore {
         self.mutation_log = preview;
         self.note_sync_root(next_pack.tree.root);
         self.current_pack = Some(next_pack);
+        self.catalog_graph_state = Some(state_address);
         self.payload_tree = Some(next_payload_tree);
         self.historical_node_tree = Some(next_historical_node_tree);
         self.history_root = next_history_root;
@@ -5665,6 +5855,9 @@ impl RedCoreGraphStore {
             options,
             resident_edge_budget_bytes,
         );
+        if let Some(journal) = &engine.journal {
+            engine.journal_graph_writer = journal.claim_graph_writer()?;
+        }
         let journal_bytes = engine.durable_log_len()?;
         engine
             .recovery_profile
@@ -5699,20 +5892,44 @@ impl RedCoreGraphStore {
     /// empty backend opens as an empty graph; a catalog that names missing or
     /// corrupt state is refused by name.
     ///
-    /// The caller owns the backend's writer exclusion and publication/flush
-    /// policy. `options` validates RedCore configuration but does not change an
-    /// already-open backend's policy or start a group-commit thread. In
-    /// particular, injecting a memory backend does not make it durable.
+    /// Concrete writable journals share one graph mount across their clones.
+    /// For other backends, the caller owns graph writer exclusion. `options`
+    /// validates RedCore configuration and the backend retains its own
+    /// publication and durability policy.
     pub fn open_with_chunk_store(
         chunk_store: Arc<dyn UnifiedChunkStore>,
         options: RedCoreOptions,
     ) -> GraphStoreResult<Self> {
         validate_redcore_options(&options)?;
+        let graph_writer = (chunk_store.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<JournalChunkStore>()
+            .map(JournalChunkStore::claim_graph_writer)
+            .transpose()?
+            .flatten();
         let payload_store: Arc<dyn TensorBlockPayloadStore> = Arc::new(
             DiskObjectStore::from_recovered_chunk_store(Arc::clone(&chunk_store))?,
         );
-        let engine = Self::assemble(chunk_store, None, None, None, options, None);
+        let mut engine = Self::assemble(chunk_store, None, None, None, options, None);
+        engine.journal_graph_writer = graph_writer;
         Self::recover_composed(engine, payload_store, true)
+    }
+
+    /// Compose the graph with the native `.RR` file's already-open journal.
+    /// A writer file can mount one graph writer and retains native command
+    /// capability. A read-only file mounts the existing snapshot-only view.
+    pub fn open_native_file(file: &RustyRed, options: RedCoreOptions) -> GraphStoreResult<Self> {
+        let mut graph = Self::open_with_chunk_store(file.store().clone(), options)?;
+        graph.native_operation_authority = file.is_writer();
+        Ok(graph)
+    }
+
+    /// Whether this graph owns the writable mount for this exact `.RR` handle.
+    pub fn is_for_native_file(&self, file: &RustyRed) -> bool {
+        self.native_operation_authority
+            && self
+                .journal_graph_writer
+                .as_ref()
+                .is_some_and(|writer| writer.matches(file.store()))
     }
 
     /// The one place a RedCore facade is assembled around a chunk backend. The
@@ -5733,6 +5950,10 @@ impl RedCoreGraphStore {
             chunk_store: UnifiedChunkStoreHandle::new(chunks),
             injected_chunk_store,
             journal,
+            journal_graph_writer: None,
+            native_operation_authority: false,
+            catalog_graph_state: None,
+            operation_mirror_failure: None,
             current_pack: None,
             payload_tree: None,
             historical_node_tree: None,
@@ -5882,6 +6103,16 @@ fn validate_redcore_options(options: &RedCoreOptions) -> GraphStoreResult<()> {
         ));
     }
     Ok(())
+}
+
+fn finish_vector_pins(pins: VectorPayloadPinGuard, operation: Option<&mut OperationPublication>) {
+    if let Some(receipt) = operation.and_then(|op| op.accepted.as_mut()) {
+        if let Err(error) = pins.finish_after_publication_reporting() {
+            receipt.maintenance_failure.get_or_insert(error);
+        }
+    } else {
+        pins.finish_after_publication();
+    }
 }
 
 fn journal_file_len(path: &Path) -> GraphStoreResult<u64> {

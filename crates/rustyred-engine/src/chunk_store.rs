@@ -24,6 +24,8 @@ pub const ROOT_NAME_DOCUMENTS: &str = "documents";
 pub const ROOT_NAME_OBJECTS: &str = "objects";
 /// Stable name of RedCore's full-text index root.
 pub const ROOT_NAME_FULLTEXT: &str = "fulltext";
+/// Stable name of the native durable command-receipt index.
+pub const ROOT_NAME_OPERATIONS: &str = "operations";
 
 /// Metadata which participates in the durable commit address.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -559,14 +561,18 @@ impl<S: ChunkStore + ?Sized> ChunkPublicationWindow<S> {
         self.pin_once(address)
     }
 
-    pub(crate) fn finish_after_publication(mut self) {
+    pub(crate) fn finish_after_publication(self) {
+        let _ = self.finish_after_publication_reporting();
+    }
+
+    pub(crate) fn finish_after_publication_reporting(mut self) -> GraphStoreResult<()> {
         // The root barrier has already succeeded, so pin cleanup can no longer
         // change the transaction outcome. Keep the guard armed on a transient
-        // cleanup error so Drop retries once; never turn a durable commit into
-        // a caller-visible Err.
-        if self.release_all().is_ok() {
-            self.armed = false;
-        }
+        // cleanup error so Drop retries and the caller can report maintenance
+        // separately from acceptance.
+        self.release_all()?;
+        self.armed = false;
+        Ok(())
     }
 }
 
