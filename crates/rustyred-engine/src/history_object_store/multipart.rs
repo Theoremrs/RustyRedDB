@@ -91,7 +91,13 @@ pub struct S3GuardedMultipartPublisher {
     scope: Arc<MultipartScope>,
     inventory: HttpClient,
     region: String,
-    initiation_unresolved: Arc<Mutex<bool>>,
+    admission: Arc<Mutex<MultipartAdmission>>,
+}
+
+enum MultipartAdmission {
+    Ready,
+    InitiationUnresolved,
+    UploadUnresolved(MultipartUploadHandle),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -195,7 +201,7 @@ impl S3GuardedMultipartPublisher {
             scope,
             inventory,
             region,
-            initiation_unresolved: Arc::new(Mutex::new(false)),
+            admission: Arc::new(Mutex::new(MultipartAdmission::Ready)),
         })
     }
 
@@ -212,6 +218,15 @@ impl S3GuardedMultipartPublisher {
                 "upload handle belongs to a different destination scope",
             ));
         }
+        let mut admission = self.admission.lock().await;
+        self.abort_exact(handle).await?;
+        if matches!(&*admission, MultipartAdmission::UploadUnresolved(active) if active == handle) {
+            *admission = MultipartAdmission::Ready;
+        }
+        Ok(())
+    }
+
+    async fn abort_exact(&self, handle: &MultipartUploadHandle) -> GraphStoreResult<()> {
         let path = self.destination.path_for(handle.address)?;
         match self.parts.abort_multipart(&path, &handle.upload_id).await {
             Ok(()) | Err(ObjectStoreError::NotFound { .. }) => Ok(()),
@@ -236,23 +251,40 @@ impl S3GuardedMultipartPublisher {
             .path_for(address)
             .map_err(ChunkPublicationError::Refused)?;
         // Hold the admission slot through the operation. Clones share it.
-        let mut unresolved = self.initiation_unresolved.lock().await;
+        let mut admission = self.admission.lock().await;
         if let Some(receipt) = self.verify_destination(&path, pin, None).await? {
             return Ok(content_receipt(receipt));
         }
         let source_path = source
             .path_for(address)
             .map_err(ChunkPublicationError::Refused)?;
-        if *unresolved {
-            return Err(ChunkPublicationError::Refused(GraphStoreError::new(
-                "history_multipart_initiation_unresolved",
-                "new uploads are held after an unresolved initiation",
-            ))
-            .into());
+        match &*admission {
+            MultipartAdmission::Ready => {}
+            MultipartAdmission::InitiationUnresolved => {
+                return Err(ChunkPublicationError::Refused(GraphStoreError::new(
+                    "history_multipart_initiation_unresolved",
+                    "new uploads are held after an unresolved initiation",
+                ))
+                .into());
+            }
+            MultipartAdmission::UploadUnresolved(handle) => {
+                return Err(MultipartCopyError::CleanupUnresolved {
+                    handle: handle.clone(),
+                    destination: None,
+                    operation: Box::new(unknown(
+                        handle.address,
+                        "prior multipart operation ended without confirmation",
+                    )),
+                    cleanup: GraphStoreError::new(
+                        "history_multipart_cleanup_pending",
+                        "settle the prior upload before starting another",
+                    ),
+                });
+            }
         }
         self.require_empty_inventory(&path).await?;
         // A dropped future while waiting for Create also leaves admission held.
-        *unresolved = true;
+        *admission = MultipartAdmission::InitiationUnresolved;
         let upload_id = self
             .initiation
             .create_multipart(&path)
@@ -270,19 +302,20 @@ impl S3GuardedMultipartPublisher {
                 ),
             });
         }
-        *unresolved = false;
         let handle = MultipartUploadHandle {
             scope: self.scope.clone(),
             address,
             upload_id,
         };
+        // Keep the exact ID in the admission slot when this future is canceled.
+        *admission = MultipartAdmission::UploadUnresolved(handle.clone());
         let parts = match self
             .upload_verified_parts(source, &source_path, pin, &path, &handle.upload_id)
             .await
         {
             Ok(parts) => parts,
             Err(error) => {
-                return self.cleanup(handle, error, None).await;
+                return self.cleanup(&mut admission, handle, error, None).await;
             }
         };
         match self
@@ -291,6 +324,7 @@ impl S3GuardedMultipartPublisher {
             .await
         {
             Ok(written) => {
+                *admission = MultipartAdmission::Ready;
                 let committed_version = generation(&written).map(str::to_owned);
                 let Some(mut receipt) = self.verify_destination(&path, pin, Some(&written)).await?
                 else {
@@ -312,7 +346,8 @@ impl S3GuardedMultipartPublisher {
                     ),
                     Ok(destination) => (unknown(address, error), destination),
                 };
-                self.cleanup(handle, operation, destination).await
+                self.cleanup(&mut admission, handle, operation, destination)
+                    .await
             }
         }
     }
@@ -464,14 +499,18 @@ impl S3GuardedMultipartPublisher {
 
     async fn cleanup(
         &self,
+        admission: &mut MultipartAdmission,
         handle: MultipartUploadHandle,
         operation: ChunkPublicationError,
         destination: Option<ChunkPublishReceipt>,
     ) -> Result<MultipartCopyReceipt, MultipartCopyError> {
-        match self.abort_upload(&handle).await {
-            Ok(()) => destination
-                .map(content_receipt)
-                .ok_or_else(|| operation.into()),
+        match self.abort_exact(&handle).await {
+            Ok(()) => {
+                *admission = MultipartAdmission::Ready;
+                destination
+                    .map(content_receipt)
+                    .ok_or_else(|| operation.into())
+            }
             Err(cleanup) => Err(MultipartCopyError::CleanupUnresolved {
                 handle,
                 destination,

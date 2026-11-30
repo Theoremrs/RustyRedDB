@@ -129,9 +129,12 @@ A source or completion failure attempts to abort its exact upload. If the
 abort is unresolved, `CleanupUnresolved` returns a scope-bound upload handle
 and any independently verified content evidence. A publisher reopened for the
 same endpoint, bucket and prefix can retry `abort_upload` with that handle.
-Cancellation or process loss can leave an invisible upload without a returned
-handle. The publisher leaves unknown uploads to the provider's finite stale
-multipart expiry or an authorized operator's exact-ID reconciliation.
+When a task is canceled after initiation, its publisher retains the exact
+handle and holds new uploads until cleanup is confirmed. The next fresh attempt
+returns that handle. Losing the publisher or process can leave an invisible
+upload without a returned handle. The publisher leaves unknown uploads to the
+provider's finite stale multipart expiry or an authorized operator's exact-ID
+reconciliation.
 
 Admit this profile only with an exclusive admission owner for the entire
 prefix, a verified finite provider expiry for abandoned uploads, and qualified

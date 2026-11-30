@@ -269,6 +269,33 @@ impl Fixture {
             .build()?;
         Ok(target)
     }
+
+    async fn cancel_after_staging(
+        &self,
+        name: &str,
+        source: &S3CompatibleChunkPublisher,
+        pin: &MultipartSourcePin,
+    ) -> Result<S3GuardedMultipartPublisher, Box<dyn Error>> {
+        let owner = self.target(name)?;
+        let mut task_owner = owner.clone();
+        let notified = Arc::new(Notify::new());
+        task_owner.parts = self
+            .builder
+            .clone()
+            .with_http_connector(Interruption::PendingPart(notified.clone()))
+            .build()?;
+        let task_source = source.clone();
+        let task_pin = pin.clone();
+        let task = tokio::spawn(async move {
+            task_owner
+                .copy_from(&task_source, &task_pin, task_pin.size)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), notified.notified()).await?;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        Ok(owner)
+    }
 }
 
 #[test]
@@ -376,16 +403,22 @@ fn guarded_multipart_qualifies_pinned_copy_and_recovery() -> Result<(), Box<dyn 
         assert!(reopened.list_uploads(&lost_path).await?.uploads.is_empty());
         println!("a lost initiation reply created one upload and reopened admission refused the pending key");
 
-        let mut canceled = fixture.target("canceled")?;
-        let notified = Arc::new(Notify::new());
-        canceled.parts = fixture.builder.clone()
-            .with_http_connector(Interruption::PendingPart(notified.clone())).build()?;
-        let task_source = source.clone();
-        let task_pin = pin.clone();
-        let task = tokio::spawn(async move { canceled.copy_from(&task_source, &task_pin, size).await });
-        tokio::time::timeout(Duration::from_secs(10), notified.notified()).await?;
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+        let live_owner = fixture.cancel_after_staging("canceled-recovery", &source, &pin).await?;
+        let blocked: MultipartCopyError = live_owner.copy_from(&source, &another, size).await.unwrap_err();
+        let MultipartCopyError::CleanupUnresolved { handle, .. } = blocked else {
+            panic!("new key must wait for the canceled upload: {blocked}");
+        };
+        let canceled_path = live_owner.destination.path_for(address)?;
+        let pending = live_owner.list_uploads(&canceled_path).await?.uploads;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].upload_id, handle.upload_id());
+        live_owner.abort_upload(&handle).await?;
+        assert_eq!(live_owner.copy_from(&source, &pin, size).await?.publication.disposition,
+            ChunkPublishDisposition::Published);
+        assert!(live_owner.destination().delete_owned(address).await?);
+        println!("live admission retained the canceled upload ID and reopened after exact abort");
+
+        drop(fixture.cancel_after_staging("canceled", &source, &pin).await?);
         let reopened = fixture.target("canceled")?;
         assert_refusal(reopened.copy_from(&source, &pin, size).await, "history_multipart_pending_upload");
         let canceled_path = reopened.destination.path_for(address)?;
