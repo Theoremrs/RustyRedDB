@@ -1158,7 +1158,7 @@ impl ChunkStoreCompaction for JournalChunkStore {
         let temp_path = compaction_temp_path(&self.inner.path);
         let rewrite_result =
             rewrite_compacted_journal(&mut state, &temp_path, &keep, self.inner.syncer.as_ref());
-        let (mut replacement, replacement_index, replacement_lengths) = match rewrite_result {
+        let (replacement, replacement_index, replacement_lengths) = match rewrite_result {
             Ok(replacement) => replacement,
             Err(error) => {
                 let _ = fs::remove_file(&temp_path);
@@ -1178,21 +1178,26 @@ impl ChunkStoreCompaction for JournalChunkStore {
         }
 
         if let Err(error) = fs::rename(&temp_path, &self.inner.path) {
-            if let Some(claim) = claim {
-                claim.publish_failed();
-            }
+            let release = claim.map(|claim| claim.publish_failed()).transpose();
             let _ = fs::remove_file(&temp_path);
+            if let Err(release_error) = release {
+                let reason = format!(
+                    "journal replacement failed ({error}) and its writer claim could not be rolled back ({release_error})"
+                );
+                state.poisoned = Some(reason.clone());
+                return Err(GraphStoreError::new("chunk_store_journal_poisoned", reason));
+            }
             return Err(journal_io("replace journal during compaction", error));
         }
-        if let Some(claim) = claim {
-            claim.publish_committed();
-        }
-        replacement
-            .seek(SeekFrom::End(0))
-            .map_err(|error| journal_io("seek compacted journal", error))?;
         state.file = replacement;
         state.index = replacement_index;
         state.chunk_lengths = replacement_lengths;
+        if let Err(error) = claim.map(|claim| claim.publish_committed()).transpose() {
+            let reason =
+                format!("journal was replaced but its writer claim could not move ({error})");
+            state.poisoned = Some(reason.clone());
+            return Err(GraphStoreError::new("chunk_store_journal_replaced", reason));
+        }
 
         sync_parent_directory(
             &self.inner.path,
@@ -1286,6 +1291,9 @@ fn rewrite_compacted_journal(
         syncer
             .sync_all(&replacement)
             .map_err(|error| journal_io("sync compacted journal", error))?;
+        replacement
+            .seek(SeekFrom::End(0))
+            .map_err(|error| journal_io("seek compacted journal", error))?;
         Ok(())
     })();
 
@@ -1618,11 +1626,11 @@ pub(crate) trait CallerWriteClaim: Send + Sync {
 
     /// The rename landed. The superseded inode is unreachable and its claim
     /// can be released.
-    fn publish_committed(&self);
+    fn publish_committed(&self) -> GraphStoreResult<()>;
 
     /// The rename did not land. The superseded inode is still the database and
     /// the claim taken on the replacement can be released.
-    fn publish_failed(&self);
+    fn publish_failed(&self) -> GraphStoreResult<()>;
 }
 
 /// Whether a scan may repair the file it is reading.

@@ -1,0 +1,158 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use serde_json::json;
+
+use crate::{InMemoryGraphStore, NodeRecord, RedCoreGraphStore};
+
+const UNRELATED_RECORDS: usize = 24;
+const PAYLOAD_BYTES: usize = 256 * 1024;
+const ALLOCATION_BUDGET: usize = 64 * 1024;
+
+thread_local! {
+    static REQUESTED: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct CountingAllocator;
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+// SAFETY: allocations and frees are forwarded unchanged to the system. The
+// counter uses allocation-free thread-local storage.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller supplies a valid layout.
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            record(layout.size());
+        }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: this pointer and layout came from the system allocator.
+        unsafe { System.dealloc(pointer, layout) };
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: the caller supplies the original allocation and a valid size.
+        let pointer = unsafe { System.realloc(pointer, layout, size) };
+        if !pointer.is_null() {
+            record(size);
+        }
+        pointer
+    }
+}
+
+fn record(size: usize) {
+    let _ = REQUESTED.try_with(|count| {
+        if let Some(bytes) = count.get() {
+            count.set(Some(bytes.saturating_add(size)));
+        }
+    });
+}
+
+// Counts successful requests from this thread, including reallocations. The
+// operation's setup and work on other test threads are outside the sample.
+fn requested_bytes(operation: impl FnOnce()) -> usize {
+    REQUESTED.with(|count| {
+        assert_eq!(count.replace(Some(0)), None);
+        operation();
+        count.replace(None).unwrap()
+    })
+}
+
+fn unrelated_records() -> impl Iterator<Item = NodeRecord> {
+    (0..UNRELATED_RECORDS).map(|index| {
+        NodeRecord::new(
+            format!("other:{index}"),
+            ["Other"],
+            json!({ "payload": "x".repeat(PAYLOAD_BYTES) }),
+        )
+    })
+}
+
+#[test]
+fn recovered_vector_designation_does_not_copy_unrelated_records() {
+    let mut baseline = InMemoryGraphStore::new();
+    for (id, embedding) in [("doc:a", [1, 0]), ("doc:b", [0, 1]), ("doc:gone", [1, 1])] {
+        baseline
+            .upsert_node(NodeRecord::new(
+                id,
+                ["Doc"],
+                json!({ "embedding": embedding }),
+            ))
+            .unwrap();
+    }
+    let mut gone = baseline.get_node("doc:gone").unwrap().clone();
+    gone.tombstone = true;
+    baseline.upsert_node(gone).unwrap();
+
+    let mut populated = baseline.clone();
+    for node in unrelated_records() {
+        populated.upsert_node(node).unwrap();
+    }
+    let owned_snapshot_bytes = requested_bytes(|| {
+        assert_eq!(populated.snapshot().nodes.len(), 3 + UNRELATED_RECORDS);
+    });
+    assert!(owned_snapshot_bytes >= UNRELATED_RECORDS * PAYLOAD_BYTES);
+
+    let baseline_bytes = requested_bytes(|| {
+        baseline
+            .install_vector_designation("Doc", "embedding", 2)
+            .unwrap();
+    });
+    let populated_bytes = requested_bytes(|| {
+        populated
+            .install_vector_designation("Doc", "embedding", 2)
+            .unwrap();
+    });
+    eprintln!(
+        "vector install requested {baseline_bytes} bytes without unrelated records and {populated_bytes} with them; owned snapshot requested {owned_snapshot_bytes}"
+    );
+    assert!(
+        populated_bytes.saturating_sub(baseline_bytes) < ALLOCATION_BUDGET,
+        "unrelated records increased designation allocations from {baseline_bytes} to {populated_bytes} bytes"
+    );
+
+    assert_eq!(
+        populated
+            .vector_index_shape("Doc", "embedding")
+            .unwrap()
+            .point_count,
+        2
+    );
+    assert_eq!(
+        populated
+            .vector_search(Some("Doc"), "embedding", &[0.0, 1.0], 1)
+            .unwrap()[0]
+            .0,
+        "doc:b"
+    );
+}
+
+#[test]
+fn repeated_ordered_designation_leaves_the_graph_and_transaction_unchanged() {
+    let mut graph = RedCoreGraphStore::memory();
+    graph
+        .upsert_node(NodeRecord::new("doc:a", ["Doc"], json!({ "score": 2 })))
+        .unwrap();
+    for node in unrelated_records() {
+        graph.upsert_node(node).unwrap();
+    }
+    graph.designate_ordered_property("Doc", "score").unwrap();
+    let first = graph.status();
+
+    let repeat_bytes = requested_bytes(|| {
+        graph.designate_ordered_property("Doc", "score").unwrap();
+    });
+    eprintln!("repeat ordered designation requested {repeat_bytes} bytes");
+    assert!(
+        repeat_bytes < ALLOCATION_BUDGET,
+        "repeat requested {repeat_bytes} bytes"
+    );
+    assert_eq!(graph.status().last_txn_id, first.last_txn_id);
+    assert_eq!(graph.status().graph_version, first.graph_version);
+    assert_eq!(graph.ordered_designations().len(), 1);
+}

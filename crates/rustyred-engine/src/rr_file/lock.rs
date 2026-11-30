@@ -150,29 +150,25 @@ pub struct RrOwner {
 /// a second open in this process is refused by the kernel as well as by the
 /// registry.
 ///
-/// Both the descriptor and the registry key are behind a `Mutex` because the
-/// file this claim is on can be replaced underneath it. Compaction publishes a
-/// compacted body by renaming a fresh file over the live one, and a claim keyed
-/// on the file has to move to the new inode or it ends up locking one that no
-/// path reaches. See [`RrWriteLock::adopt_replacement`].
+/// Compaction holds both inode claims until the rename reports its outcome.
+/// The descriptor and registry key for each inode move together.
 #[derive(Debug)]
 pub struct RrWriteLock {
-    database: Mutex<File>,
     database_path: PathBuf,
     lock_path: PathBuf,
-    process_key: Mutex<FileKey>,
-    /// The descriptor this claim held before an adoption that has not yet been
-    /// reported as published, still locked and still registered.
-    ///
-    /// Publishing a compacted body is a rename, and a rename is not the
-    /// instant the claim moves: it is the instant the old inode stops being
-    /// reachable. Between adopting the replacement and renaming it into place
-    /// the database path still resolves to the old inode, so letting go of it
-    /// at adoption time leaves the live file unclaimed for the length of a
-    /// rename. Holding both is what closes that window, and it is safe to hold
-    /// both because one process never conflicts with itself here: these are two
-    /// inodes, not two claims on one.
-    superseded: Mutex<Option<(File, FileKey)>>,
+    state: Mutex<Option<ClaimState>>,
+}
+
+#[derive(Debug)]
+struct ClaimState {
+    live: ClaimedFile,
+    replacement: Option<ClaimedFile>,
+}
+
+#[derive(Debug)]
+struct ClaimedFile {
+    file: File,
+    key: FileKey,
 }
 
 impl RrWriteLock {
@@ -184,30 +180,16 @@ impl RrWriteLock {
 
     /// The locked database descriptor, for a caller that has to write the file
     /// it just claimed.
-    pub(super) fn database_mut(&mut self) -> &mut File {
-        // `&mut self` means nothing else can be inside the mutex, and a
-        // poisoned mutex here still yields the one descriptor this claim holds.
-        self.database
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    pub(super) fn database_mut(&mut self) -> GraphStoreResult<&mut File> {
+        let state = self.state.get_mut().map_err(|_| poisoned())?;
+        state
+            .as_mut()
+            .map(|claims| &mut claims.live.file)
+            .ok_or_else(|| invalid_transition("cannot access a released claim"))
     }
 
-    /// Take a second claim, on the file that is about to be renamed over this
-    /// one, without letting go of the first.
-    ///
-    /// Called by compaction, the one operation that replaces the file a claim
-    /// is on. It has to happen before the rename rather than after: between a
-    /// rename and a re-acquisition the new inode is reachable by the database
-    /// path and unclaimed, and a second writer asking for it in that window
-    /// would be granted it.
-    ///
-    /// Adopting does not finish the move. The old inode is still the one the
-    /// database path resolves to until the rename lands, so this claim keeps
-    /// holding it and the caller says which way the publish went with
-    /// [`RrWriteLock::publish_committed`] or
-    /// [`RrWriteLock::publish_failed`]. Saying neither leaves both inodes
-    /// claimed, which refuses writers that should have been admitted but never
-    /// admits one that should have been refused.
+    /// Claim the replacement before the journal renames it over the database.
+    /// Both inodes stay claimed until the caller reports the rename outcome.
     pub(super) fn adopt_replacement(&self, replacement: &File) -> GraphStoreResult<()> {
         let io = |action: &str, error: std::io::Error| {
             GraphStoreError::new(
@@ -216,101 +198,70 @@ impl RrWriteLock {
             )
         };
 
-        // A dup shares the open file description, so this has to be a fresh
-        // descriptor on the replacement, not a second handle onto the caller's.
-        let adopted = replacement
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        let claims = state
+            .as_mut()
+            .ok_or_else(|| invalid_transition("cannot adopt against a released claim"))?;
+        if claims.replacement.is_some() {
+            return Err(invalid_transition("a replacement claim is already pending"));
+        }
+
+        // The duplicate keeps the replacement locked even if the journal
+        // closes its descriptor before reporting the rename outcome.
+        let file = replacement
             .try_clone()
             .map_err(|error| io("duplicate the compacted body of", error))?;
-        FileExt::try_lock_exclusive(&adopted)
-            .map_err(|error| io("claim the compacted body of", error))?;
-        let adopted_key = FileKey::of(&adopted, &self.database_path)?;
-
-        let mut held = self.database.lock().map_err(|_| poisoned())?;
-        let mut key = self.process_key.lock().map_err(|_| poisoned())?;
-        let mut superseded = self.superseded.lock().map_err(|_| poisoned())?;
-        claim_process_key(&adopted_key, &self.database_path)?;
-
-        let previous = std::mem::replace(&mut *held, adopted);
-        let previous_key = std::mem::replace(&mut *key, adopted_key);
-        // An adoption that was never reported can only mean a publish that
-        // neither committed nor failed, which is not reachable from the one
-        // caller. Release it rather than keeping a descriptor nobody can name.
-        if let Some((stale, stale_key)) = superseded.replace((previous, previous_key)) {
-            drop(stale);
-            release_process_key(&stale_key);
+        let key = FileKey::of(&file, &self.database_path)?;
+        claim_process_key(&key, &self.database_path)?;
+        if let Err(error) = FileExt::try_lock_exclusive(&file) {
+            release_process_key(&key);
+            return Err(io("claim the compacted body of", error));
         }
+        claims.replacement = Some(ClaimedFile { file, key });
         Ok(())
     }
 
-    /// The rename landed: the superseded inode is now unreachable, so let it go.
-    ///
-    /// Until this runs, the descriptor on the old inode is what keeps its
-    /// number from being handed to a different file, which is why the registry
-    /// key is removed here and not earlier.
-    pub(super) fn publish_committed(&self) {
-        let taken = self
-            .superseded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some((superseded, superseded_key)) = taken {
-            drop(superseded);
-            release_process_key(&superseded_key);
-        }
+    /// The rename landed. Release the claim on the superseded inode.
+    pub(super) fn publish_committed(&self) -> GraphStoreResult<()> {
+        self.finish_replacement(true)
     }
 
-    /// The rename did not land: the old inode is still the database, so put the
-    /// claim back on it and drop the one taken on the replacement.
-    pub(super) fn publish_failed(&self) {
-        let mut held = self
-            .database
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut key = self
-            .process_key
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut superseded = self
-            .superseded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((previous, previous_key)) = superseded.take() {
-            let abandoned = std::mem::replace(&mut *held, previous);
-            let abandoned_key = std::mem::replace(&mut *key, previous_key);
-            drop(abandoned);
-            release_process_key(&abandoned_key);
-        }
+    /// The rename failed. Release the claim on the replacement inode.
+    pub(super) fn publish_failed(&self) -> GraphStoreResult<()> {
+        self.finish_replacement(false)
+    }
+
+    fn finish_replacement(&self, renamed: bool) -> GraphStoreResult<()> {
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        let claims = state
+            .as_mut()
+            .ok_or_else(|| invalid_transition("cannot publish against a released claim"))?;
+        let replacement = claims
+            .replacement
+            .take()
+            .ok_or_else(|| invalid_transition("no replacement claim is pending"))?;
+        let retired = if renamed {
+            std::mem::replace(&mut claims.live, replacement)
+        } else {
+            replacement
+        };
+        release_claimed_files([retired]);
+        Ok(())
     }
 }
 
 impl Drop for RrWriteLock {
     fn drop(&mut self) {
-        // Best effort, and deliberately so. A failure here cannot be reported
-        // and must not panic, and the kernel releases the lock when the
-        // descriptor closes regardless of what happens to the label.
-        //
-        // The label goes first. Releasing the lock first would let another
-        // process take the claim and publish its own record, which this drop
-        // would then delete.
+        // Remove the label before releasing the lock. A new writer can
+        // publish its own label as soon as it acquires the kernel lock.
         let _ = std::fs::remove_file(&self.lock_path);
-        let _ = FileExt::unlock(self.database_mut());
-        let key = self
-            .process_key
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        release_process_key(&key);
-        // An adoption whose publish was never reported still holds the inode
-        // it superseded. Closing the descriptor releases that lock; the key
-        // has to come out by hand.
-        if let Some((superseded, superseded_key)) = self
-            .superseded
+        if let Some(claims) = self
+            .state
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            drop(superseded);
-            release_process_key(&superseded_key);
+            release_claimed_files(std::iter::once(claims.live).chain(claims.replacement));
         }
     }
 }
@@ -485,26 +436,29 @@ fn claim(file: File, database_path: &Path, device: &DeviceId) -> GraphStoreResul
             ));
         }
 
-        publish_owner(&lock_path, device).map_err(|error| {
-            // The claim is real even if the label failed, so surrender it
-            // rather than holding a lock nobody can attribute.
-            let _ = FileExt::unlock(&file);
-            error
-        })?;
+        publish_owner(&lock_path, device)?;
 
         Ok(())
     })();
 
     match result {
         Ok(()) => Ok(RrWriteLock {
-            database: Mutex::new(file),
             database_path: database_path.to_path_buf(),
             lock_path,
-            process_key: Mutex::new(process_key),
-            superseded: Mutex::new(None),
+            state: Mutex::new(Some(ClaimState {
+                live: ClaimedFile {
+                    file,
+                    key: process_key,
+                },
+                replacement: None,
+            })),
         }),
         Err(error) => {
-            release_process_key(&process_key);
+            // This is a fresh descriptor. Closing it while the registry is
+            // locked also releases any flock acquired before the failure.
+            let mut held = lock_registry_for_release();
+            drop(file);
+            held.remove(&process_key);
             Err(error)
         }
     }
@@ -623,11 +577,10 @@ fn poisoned() -> GraphStoreError {
     GraphStoreError::new("rr_writer_lock_poisoned", "RR writer claim is poisoned")
 }
 
-/// Move this process's registry entry from one file identity to another.
-///
-/// One critical section, so no other thread can observe the claim as belonging
-/// to neither file. The insert cannot collide: the caller already holds an
-/// exclusive `flock` on the identity being inserted.
+fn invalid_transition(message: &str) -> GraphStoreError {
+    GraphStoreError::new("rr_writer_invalid_transition", message)
+}
+
 /// Record that this process holds the claim on `process_key`, or refuse.
 ///
 /// The kernel would refuse a second `flock` too, since `flock` conflicts
@@ -660,6 +613,25 @@ fn release_process_key(process_key: &FileKey) {
         if let Ok(mut held) = registry.lock() {
             held.remove(process_key);
         }
+    }
+}
+
+fn lock_registry_for_release() -> std::sync::MutexGuard<'static, BTreeSet<FileKey>> {
+    RR_PROCESS_LOCKS
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn release_claimed_files(claims: impl IntoIterator<Item = ClaimedFile>) {
+    // A local opener consults this registry before taking flock. Keep that
+    // check blocked until each released inode is unlocked and unregistered.
+    let mut held = lock_registry_for_release();
+    for ClaimedFile { file, key } in claims {
+        // Compaction shares an open file description with the journal.
+        let _ = FileExt::unlock(&file);
+        drop(file);
+        held.remove(&key);
     }
 }
 
@@ -752,7 +724,7 @@ mod tests {
             .adopt_replacement(&replacement)
             .expect("adopt the compacted body");
         std::fs::rename(&replacement_path, &database).expect("publish the replacement");
-        publisher.publish_committed();
+        publisher.publish_committed().unwrap();
 
         let stale_claim = claim(stale, &database, &DeviceId::new("contender"));
         assert!(
@@ -776,18 +748,17 @@ mod tests {
         claim
             .adopt_replacement(&replacement)
             .expect("adopt the compacted body");
-        claim.publish_failed();
+        claim.publish_failed().unwrap();
 
         assert_eq!(refusal(&database).code, "rr_writer_held");
 
-        // The replacement is nobody's database now. Compaction removes it, and
-        // a claim left on it would refuse an inode that later reuses its
-        // number, so the release has to be observable.
-        drop(replacement);
+        // The abandoned replacement must be unlocked even while the journal
+        // still holds its copy of the replacement descriptor.
         let abandoned = dir.join("Travis.RR.compacting");
         let second = claim_existing(&abandoned, &DeviceId::new("second writer"))
             .expect("the abandoned replacement must no longer be claimed");
         drop(second);
+        drop(replacement);
 
         drop(claim);
         let _ = std::fs::remove_dir_all(&dir);
@@ -804,7 +775,7 @@ mod tests {
         claim
             .adopt_replacement(&replacement_in(&dir))
             .expect("adopt the compacted body");
-        claim.publish_committed();
+        claim.publish_committed().unwrap();
 
         // No rename happened in this test, so the old inode is still reachable
         // and claiming it must now succeed. In the real sequence the rename has
@@ -815,5 +786,74 @@ mod tests {
 
         drop(claim);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_adoption_cannot_replace_the_pending_claim() {
+        let dir = scratch("double-adopt");
+        let database = dir.join("graph.rr");
+        let writer = claim_new(&database, &DeviceId::new("writer")).unwrap();
+        let replacement = replacement_in(&dir);
+        let other = File::create(dir.join("other.compacting")).unwrap();
+
+        for rejected in [writer.publish_committed(), writer.publish_failed()] {
+            assert_eq!(rejected.unwrap_err().code, "rr_writer_invalid_transition");
+        }
+        writer.adopt_replacement(&replacement).unwrap();
+        assert_eq!(
+            writer.adopt_replacement(&other).unwrap_err().code,
+            "rr_writer_invalid_transition"
+        );
+        writer.publish_failed().unwrap();
+        assert_eq!(
+            writer.publish_failed().unwrap_err().code,
+            "rr_writer_invalid_transition"
+        );
+        assert_eq!(refusal(&database).code, "rr_writer_held");
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_holds_flock_until_it_can_remove_the_process_claim() {
+        use std::time::{Duration, Instant};
+
+        let dir = scratch("atomic-release");
+        let database = dir.join("graph.rr");
+        let writer = claim_new(&database, &DeviceId::new("writer")).unwrap();
+        let label = writer.lock_path().to_path_buf();
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&database)
+            .unwrap();
+        let held = RR_PROCESS_LOCKS.get().unwrap().lock().unwrap();
+        let closer = std::thread::spawn(move || drop(writer));
+
+        // A disappearing label marks the beginning of release. Keep the
+        // registry blocked and probe the kernel lock across that window.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while label.exists() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let began_release = !label.exists();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let mut lock_became_available = false;
+        while Instant::now() < deadline {
+            if FileExt::try_lock_exclusive(&probe).is_ok() {
+                FileExt::unlock(&probe).unwrap();
+                lock_became_available = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(held);
+        closer.join().unwrap();
+        assert!(began_release);
+        assert!(!lock_became_available);
+        drop(claim_existing(&database, &DeviceId::new("next writer")).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -4297,9 +4297,15 @@ impl RedCoreGraphStore {
         label: &str,
         property_name: &str,
     ) -> GraphStoreResult<()> {
+        // Writes maintain an existing designation, so repeating it needs
+        // neither staging nor a journal transaction.
+        let key = (label.to_string(), property_name.to_string());
+        if self.store.ordered_indexes.contains_key(&key) {
+            return Ok(());
+        }
         let designation = OrderedDesignation {
-            label: label.to_string(),
-            property: property_name.to_string(),
+            label: key.0,
+            property: key.1,
         };
         let txn_id = self.last_txn_id + 1;
         let mut staged = self.store.clone();
