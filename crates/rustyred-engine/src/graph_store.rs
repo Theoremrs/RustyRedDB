@@ -62,7 +62,7 @@ use crate::versioned_graph::{
     hydrate_in_memory_graph_from_payload_index_profiled, prolly_validation_selected,
     recovered_graph_pack_descriptor, retarget_graph_pack_version, update_graph_payload_index,
     CompiledGraphPack, GraphCompileOptions, GraphObjectKind, GraphPackManifest, GraphPayloadRecord,
-    GraphProllyTree, GraphTreeEntry, GraphTreeParityAudit,
+    GraphProllyTree, GraphTreeEntry, GraphTreeParityAudit, ProllyReader,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
@@ -3381,12 +3381,19 @@ impl RedCoreGraphStore {
     }
 
     fn operation_catalog(&self) -> GraphStoreResult<Option<(Hash, RootCatalog)>> {
-        let unsupported = || {
+        self.native_writer_journal(|| {
             GraphStoreError::new(
                 "redcore_operation_unsupported",
                 "durable operations require an exclusively opened native file or directory journal",
             )
-        };
+        })?
+        .operation_catalog()
+    }
+
+    fn native_writer_journal(
+        &self,
+        unsupported: fn() -> GraphStoreError,
+    ) -> GraphStoreResult<&JournalChunkStore> {
         let writer = self.journal_graph_writer.as_ref().ok_or_else(unsupported)?;
         if !self.native_operation_authority {
             let (journal, directory_lock) = self
@@ -3400,9 +3407,9 @@ impl RedCoreGraphStore {
                 &directory_lock.process_key.join(REDCORE_LOCK_FILE),
                 "graph directory lock",
             )?;
-            return journal.operation_catalog();
+            return Ok(journal);
         }
-        writer.store().operation_catalog()
+        Ok(writer.store())
     }
 
     /// Check that the resident graph can serve the current facade state.
@@ -3526,6 +3533,98 @@ impl RedCoreGraphStore {
             head,
             after,
             limit,
+        )
+    }
+
+    /// Read one node by ID at an exact retained graph position.
+    ///
+    /// Requires an exclusively opened native `.RR` graph or a durable directory
+    /// journal. The operation holds the same journal read lease used by pinned
+    /// values. It reads the accepted catalog and captured graph history without
+    /// scanning the graph. The ID limit is 4096 bytes. The caller's cumulative
+    /// decoded chunk budget is capped at 4 MiB. Journal buffering can read
+    /// ahead into neighboring frames.
+    ///
+    /// `None` selects the latest indexed graph revision. Metadata-only
+    /// transactions leave that position unchanged. A blank store can return
+    /// its empty origin. Other positions require an indexed revision and an
+    /// expired, unknown, or headerless position returns
+    /// `retained_graph_unavailable`. A missing or tombstoned node at an
+    /// available position returns `None`. Stored TTL stays visible until
+    /// a deletion is committed.
+    pub fn read_retained_graph_node(
+        &self,
+        expected: Option<GraphFeedPosition>,
+        id: &str,
+        max_read_bytes: usize,
+    ) -> GraphStoreResult<(GraphFeedPosition, Option<NodeRecord>)> {
+        const MAX_ID_BYTES: usize = 4096;
+        const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
+
+        let journal = self.native_writer_journal(|| {
+            GraphStoreError::new(
+                "retained_graph_unsupported",
+                "retained graph reads require an exclusively opened native file or directory journal",
+            )
+        })?;
+        if id.is_empty() || id.len() > MAX_ID_BYTES {
+            return Err(GraphStoreError::new(
+                "retained_graph_node_id_invalid",
+                "retained graph point key is outside the supported byte bounds",
+            ));
+        }
+        let head = self.published_graph_descriptors()?.map_or(
+            GraphFeedPosition::GENESIS,
+            |(pack, payload)| GraphFeedPosition {
+                transaction: self.last_txn_id,
+                commit: Some(pack.commit.commit_hash),
+                logical_root: Some(pack.tree.root),
+                payload_root: Some(payload.root),
+            },
+        );
+        let (catalog, _lease) = journal.retain_reads_at_root()?;
+        let mut reader = ProllyReader::bounded(
+            journal as &dyn ChunkStore,
+            max_read_bytes.min(MAX_READ_BYTES),
+        );
+        let catalog = catalog
+            .map(|address| {
+                let bytes = reader.fetch_chunk(address)?.ok_or_else(|| {
+                    GraphStoreError::new(
+                        "chunk_store_catalog_missing",
+                        "retained graph catalog is missing",
+                    )
+                })?;
+                RootCatalog::from_bytes(&bytes)
+            })
+            .transpose()?;
+        let named_state = catalog
+            .as_ref()
+            .and_then(|catalog| catalog.get(ROOT_NAME_REDCORE));
+        if named_state != self.catalog_graph_state {
+            return Err(GraphStoreError::new(
+                "retained_graph_reopen_required",
+                "accepted catalog no longer names the mounted graph state",
+            ));
+        }
+        if let Some(catalog) = catalog {
+            let expected_root = match head.logical_root {
+                Some(address) => address,
+                None => Hash::of(&canonical_leaf_preimage(&[])?),
+            };
+            if catalog.graph_root()? != expected_root {
+                return Err(GraphStoreError::new(
+                    "graph_history_integrity",
+                    "accepted graph root differs from the mounted graph descriptors",
+                ));
+            }
+        }
+        crate::graph_history::feed::read_retained_node(
+            &mut reader,
+            self.history_root,
+            head,
+            expected,
+            id,
         )
     }
 
@@ -8631,6 +8730,10 @@ mod graph_journal_operation_tests;
 #[cfg(all(test, unix))]
 #[path = "graph_retention_tests.rs"]
 mod graph_retention_tests;
+
+#[cfg(all(test, unix))]
+#[path = "retained_graph_node_tests.rs"]
+mod retained_graph_node_tests;
 
 #[cfg(test)]
 #[path = "graph_preparation_tests.rs"]

@@ -3996,7 +3996,14 @@ pub(crate) fn graph_payload_at_with_limit(
 ) -> GraphStoreResult<Option<GraphPayloadRecord>> {
     let mut reader = ProllyReader::new(store);
     reader.byte_limit = byte_limit;
-    graph_payload_at_with_reader(&mut reader, logical_tree, payload_tree, graph_version, key)
+    graph_payload_at_with_reader(
+        &mut reader,
+        logical_tree,
+        payload_tree,
+        graph_version,
+        key,
+        false,
+    )
 }
 
 /// Reuse a verified tree reader and charge the selected payload against its
@@ -4007,17 +4014,20 @@ pub(crate) fn graph_payload_at_with_reader(
     payload_tree: &GraphProllyTree,
     graph_version: u64,
     key: &str,
+    check_record_version: bool,
 ) -> GraphStoreResult<Option<GraphPayloadRecord>> {
     let logical = graph_tree_entry_with_reader(reader, logical_tree, key)?;
     let payload = graph_tree_entry_with_reader(reader, payload_tree, key)?;
     match (logical, payload) {
         (None, None) => Ok(None),
-        (Some(logical), Some(payload)) => {
-            validated_graph_payload_record_using(&logical, &payload, graph_version, |address| {
-                reader.fetch_chunk(address)
-            })
-            .map(Some)
-        }
+        (Some(logical), Some(payload)) => validated_graph_payload_record_using(
+            &logical,
+            &payload,
+            graph_version,
+            check_record_version,
+            |address| reader.fetch_chunk(address),
+        )
+        .map(Some),
         _ => Err(GraphStoreError::new(
             "graph_payload_index_mismatch",
             "pinned logical and payload key sets differ",
@@ -5937,7 +5947,7 @@ fn validated_graph_payload_record(
     graph_version: u64,
     byte_limit: Option<usize>,
 ) -> GraphStoreResult<GraphPayloadRecord> {
-    validated_graph_payload_record_using(logical, payload, graph_version, |address| {
+    validated_graph_payload_record_using(logical, payload, graph_version, false, |address| {
         read_graph_chunk(store, address, byte_limit)
     })
 }
@@ -5946,6 +5956,7 @@ fn validated_graph_payload_record_using(
     logical: &GraphTreeEntry,
     payload: &GraphTreeEntry,
     graph_version: u64,
+    check_record_version: bool,
     fetch: impl FnOnce(Hash) -> GraphStoreResult<Option<Arc<[u8]>>>,
 ) -> GraphStoreResult<GraphPayloadRecord> {
     if logical.key != payload.key
@@ -5975,6 +5986,12 @@ fn validated_graph_payload_record_using(
         )
     })?;
     let record = decode_canonical_graph_payload(payload.object_hash, &bytes)?;
+    if check_record_version && record.version() > graph_version {
+        return Err(GraphStoreError::new(
+            "graph_payload_version_mismatch",
+            "the decoded record version exceeds the selected graph revision",
+        ));
+    }
     if record.key() != logical.key || record.kind() != logical.kind {
         return Err(GraphStoreError::new(
             "graph_payload_record_mismatch",
