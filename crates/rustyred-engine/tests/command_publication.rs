@@ -1,19 +1,27 @@
 use std::collections::BTreeMap;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use rustyred_thg_core::chunk_store::{
     ChunkStore, ChunkStoreCatalog, CommitMeta, ROOT_NAME_GRAPH, ROOT_NAME_OPERATIONS,
 };
+use rustyred_thg_core::graph_history::GraphCommitMetadata;
 use rustyred_thg_core::graph_store::{
-    RedCoreGraphStore, RedCoreOptions, MAX_OPERATION_RESULT_BYTES,
+    GraphBatchPreparer, GraphStoreError, OperationPosition, RedCoreGraphStore, RedCoreOptions,
+    StoredOperationRejection, StoredOperationResolution, StoredPreparedOperation,
+    MAX_OPERATION_RESULT_BYTES,
 };
 use rustyred_thg_core::hash::Hash;
+use rustyred_thg_core::hooks::GraphCommitObserver;
 use rustyred_thg_core::reachability::{compact_committed_reachable, CoreReachabilityCodec};
 use rustyred_thg_core::rr_file::RustyRed;
 use rustyred_thg_core::versioned_graph::{
     build_prolly_tree_from_entries, canonical_leaf_preimage, canonical_parent_preimage,
     decode_canonical_tree_node, GraphObjectKind, GraphTreeChild, GraphTreeEntry, StoredProllyNode,
 };
-use rustyred_thg_core::{GraphMutation, GraphMutationBatch, GraphRead, NodeRecord};
+use rustyred_thg_core::{EdgeRecord, GraphMutation, GraphMutationBatch, GraphRead, NodeRecord};
 use serde_json::json;
 use theorem_surface_contracts::desktop::DeviceId;
 
@@ -23,6 +31,377 @@ fn batch(id: &str) -> GraphMutationBatch {
         ["Record"],
         json!({"value": id}),
     ))])
+}
+
+fn metadata() -> GraphCommitMetadata {
+    GraphCommitMetadata {
+        author: "command test".to_owned(),
+        message: "exercise prepared publication".to_owned(),
+        timestamp_unix_ms: 1,
+    }
+}
+
+#[test]
+fn terminal_observation_cannot_replace_prior_v1_or_v2_acceptance() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut graph = RedCoreGraphStore::open(directory.path(), RedCoreOptions::default()).unwrap();
+    let initial = graph.sync_cursor();
+    let digest = Hash::of(b"same original command");
+    let v1 = Hash::of(b"v1 key");
+    let v2 = Hash::of(b"v2 key");
+    let first = graph
+        .commit_operation(v1, digest, vec![1], batch("first"))
+        .unwrap();
+    let second = graph
+        .commit_operation_noop(v2, digest, vec![2], graph.sync_cursor(), metadata())
+        .unwrap();
+    let current = graph.sync_cursor();
+    let original = StoredOperationRejection {
+        request_digest: digest,
+        code: "policy_refusal".into(),
+        message: "an incompatible refusal".into(),
+    };
+    for (key, expected) in [
+        (
+            v1,
+            StoredPreparedOperation {
+                operation: first,
+                position: None,
+            },
+        ),
+        (v2, second),
+    ] {
+        assert_eq!(
+            graph
+                .record_operation_rejection(key, initial, original.clone())
+                .unwrap(),
+            StoredOperationResolution::Accepted(expected),
+        );
+        let different = StoredOperationRejection {
+            request_digest: Hash::of(b"a changed command"),
+            ..original.clone()
+        };
+        assert_eq!(
+            graph
+                .record_operation_rejection(key, current, different)
+                .unwrap_err()
+                .code,
+            "redcore_operation_conflict",
+        );
+    }
+
+    let rejected = Hash::of(b"terminal refusal key");
+    assert_eq!(
+        graph
+            .record_operation_rejection(rejected, current, original.clone())
+            .unwrap(),
+        StoredOperationResolution::Rejected(original),
+    );
+    assert_eq!(
+        graph.lookup_committed_operation(rejected).unwrap_err().code,
+        "redcore_operation_terminal_rejection",
+    );
+    assert_eq!(
+        graph
+            .commit_operation(rejected, digest, Vec::new(), batch("rejected"))
+            .unwrap_err()
+            .code,
+        "redcore_operation_terminal_rejection",
+    );
+    assert_eq!(
+        graph
+            .commit_operation(
+                rejected,
+                Hash::of(b"changed rejected request"),
+                Vec::new(),
+                batch("rejected")
+            )
+            .unwrap_err()
+            .code,
+        "redcore_operation_conflict",
+    );
+    assert_eq!(graph.sync_cursor(), current);
+}
+
+#[test]
+fn prepared_mixed_operation_retains_its_original_position() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut graph = RedCoreGraphStore::open(directory.path(), RedCoreOptions::default()).unwrap();
+    graph.commit_batch(batch("source")).unwrap();
+    graph.commit_batch(batch("remove")).unwrap();
+    let key = Hash::of(b"prepared mixed operation");
+    let digest = Hash::of(b"replace a node and link it");
+    let command = GraphMutationBatch::new([
+        GraphMutation::NodeDelete("remove".to_owned()),
+        GraphMutation::NodeUpsert(NodeRecord::new("target", ["Record"], json!({}))),
+        GraphMutation::EdgeUpsert(EdgeRecord::new(
+            "link",
+            "source",
+            "Links",
+            "target",
+            json!({}),
+        )),
+    ]);
+    let receipt = graph
+        .commit_operation_checked(
+            key,
+            digest,
+            b"accepted mixed".to_vec(),
+            command,
+            metadata(),
+            |_, _| Ok(()),
+        )
+        .expect("mixed native operation should be accepted");
+    assert!(graph.get_node("remove").unwrap().is_none());
+    assert!(graph.get_node("target").unwrap().is_some());
+    assert!(graph.get_edge("link").unwrap().is_some());
+    assert_eq!(receipt.operation.txn_id, 3);
+    assert_eq!(
+        receipt.position,
+        Some(OperationPosition {
+            sync_root: graph.sync_cursor().root,
+            graph_version: graph.status().graph_version,
+            writes: 2,
+        })
+    );
+    let later = graph.commit_batch(batch("later")).unwrap();
+    assert_eq!(later.txn_id, 4);
+    drop(graph);
+    let mut graph = RedCoreGraphStore::open(directory.path(), RedCoreOptions::default()).unwrap();
+    assert_eq!(
+        graph.lookup_committed_prepared_operation(key).unwrap(),
+        Some(receipt.clone())
+    );
+    assert_eq!(
+        graph.lookup_committed_operation(key).unwrap(),
+        Some(receipt.operation.clone())
+    );
+    assert_eq!(
+        graph
+            .commit_operation_checked(
+                key,
+                digest,
+                b"ignored new result".to_vec(),
+                batch("ignored").with_expected_root(Hash::of(b"stale")),
+                metadata(),
+                |_, _| panic!("known retry must bypass admission"),
+            )
+            .unwrap(),
+        receipt,
+    );
+    assert_eq!(graph.sync_cursor().txn_id, later.txn_id);
+}
+
+#[test]
+fn explicit_native_noop_advances_only_the_durable_transaction() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("prepared-noop.RR");
+    let device = DeviceId::new("prepared-noop");
+    let file = RustyRed::create(&path, &device).unwrap();
+    let mut graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default()).unwrap();
+    let v1_key = Hash::of(b"v1 operation retained beside v2");
+    let v1_digest = Hash::of(b"a command written with the original receipt codec");
+    let v1 = graph
+        .commit_operation(v1_key, v1_digest, b"v1".to_vec(), batch("existing"))
+        .unwrap();
+    let before = graph.sync_cursor();
+    let before_version = graph.status().graph_version;
+    let before_commit = graph
+        .pin_graph_history()
+        .unwrap()
+        .head_roots()
+        .logical_commit;
+    let observed = Arc::new(AtomicUsize::new(0));
+    let event_count = Arc::clone(&observed);
+    graph.attach_commit_observer(GraphCommitObserver::new(move |_| {
+        event_count.fetch_add(1, Ordering::Relaxed);
+    }));
+    let key = Hash::of(b"prepared explicit no-op");
+    let digest = Hash::of(b"a token for an unchanged command");
+    let receipt = graph
+        .commit_operation_noop(key, digest, b"unchanged".to_vec(), before, metadata())
+        .expect("explicit native no-op should be accepted");
+    assert_eq!(graph.sync_cursor().txn_id, before.txn_id + 1);
+    assert_eq!(graph.sync_cursor().root, before.root);
+    assert_eq!(graph.status().graph_version, before_version);
+    assert_eq!(
+        receipt.position,
+        Some(OperationPosition {
+            sync_root: before.root,
+            graph_version: before_version,
+            writes: 0,
+        })
+    );
+    let history = graph.pin_graph_history().unwrap();
+    let noop = history.entry(receipt.operation.commit_id).unwrap();
+    assert_eq!(noop.commit.parent_commits, [before_commit]);
+    assert_eq!(noop.roots.transaction, receipt.operation.txn_id);
+    assert!(noop.changed_object_keys.is_empty());
+    assert_eq!(observed.load(Ordering::Relaxed), 0);
+    let stale = Hash::of(b"stale otherwise fresh no-op");
+    assert_eq!(
+        graph
+            .commit_operation_noop(stale, digest, vec![], before, metadata())
+            .unwrap_err()
+            .cursor,
+        Some(graph.sync_cursor()),
+    );
+    assert!(graph
+        .lookup_committed_prepared_operation(stale)
+        .unwrap()
+        .is_none());
+    drop(history);
+    graph.set_keep_history(false);
+    graph.commit_batch(batch("later")).unwrap();
+    let latest = graph.sync_cursor();
+    compact_committed_reachable(file.store().as_ref(), &CoreReachabilityCodec).unwrap();
+    drop(graph);
+    drop(file);
+    let file = RustyRed::open(&path, &device).unwrap();
+    let mut graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default()).unwrap();
+    assert_eq!(graph.sync_cursor(), latest);
+    assert!(graph
+        .pin_graph_history()
+        .unwrap()
+        .entry(receipt.operation.commit_id)
+        .is_err());
+    assert_eq!(
+        graph.lookup_committed_prepared_operation(key).unwrap(),
+        Some(receipt.clone())
+    );
+    let v1_replayed = graph
+        .commit_operation_noop(v1_key, v1_digest, vec![], before, metadata())
+        .unwrap();
+    assert_eq!(v1_replayed.operation, v1);
+    assert!(v1_replayed.position.is_none());
+    assert_eq!(
+        graph
+            .commit_operation_noop(key, digest, vec![], before, metadata())
+            .unwrap(),
+        receipt,
+    );
+    assert_eq!(graph.sync_cursor(), latest);
+}
+
+#[cfg(feature = "test-fault-injection")]
+#[test]
+fn no_op_receipt_and_position_reconcile_after_an_unacknowledged_barrier() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("prepared-noop-fault.RR");
+    let device = DeviceId::new("prepared-noop-fault");
+    let file = RustyRed::create(&path, &device).unwrap();
+    let mut graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default()).unwrap();
+    graph.commit_batch(batch("existing")).unwrap();
+    let before = graph.sync_cursor();
+    let version = graph.status().graph_version;
+    let key = Hash::of(b"no-op at an unacknowledged barrier");
+    let digest = Hash::of(b"accepted unchanged command");
+    file.store().inject_root_sync_failure_for_test(true, true);
+    let error = graph
+        .commit_operation_noop(key, digest, b"unchanged".to_vec(), before, metadata())
+        .unwrap_err();
+    assert_eq!(error.code, "chunk_store_journal_poisoned");
+    assert_eq!(
+        graph
+            .lookup_committed_prepared_operation(key)
+            .unwrap_err()
+            .code,
+        error.code,
+    );
+    drop(graph);
+    drop(file);
+
+    let file = RustyRed::open(&path, &device).unwrap();
+    let mut graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default()).unwrap();
+    let receipt = graph
+        .lookup_committed_prepared_operation(key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.operation.result, b"unchanged");
+    assert_eq!(receipt.operation.txn_id, before.txn_id + 1);
+    assert_eq!(
+        receipt.position,
+        Some(OperationPosition {
+            sync_root: before.root,
+            graph_version: version,
+            writes: 0,
+        })
+    );
+    assert_eq!(graph.sync_cursor().root, before.root);
+    assert_eq!(
+        graph
+            .commit_operation_noop(key, digest, vec![], before, metadata())
+            .unwrap(),
+        receipt,
+    );
+    assert_eq!(graph.sync_cursor().txn_id, receipt.operation.txn_id);
+}
+
+#[test]
+fn prepared_command_admission_can_refuse_a_synthesized_mutation() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut graph = RedCoreGraphStore::open(directory.path(), RedCoreOptions::default()).unwrap();
+    graph.attach_batch_preparer(GraphBatchPreparer::new(|_, incoming| {
+        let mut prepared = incoming.clone();
+        prepared.mutations.extend(batch("outside-scope").mutations);
+        Ok(prepared)
+    }));
+    let before = graph.sync_cursor();
+    let key = Hash::of(b"prepared admission");
+    let digest = Hash::of(b"reject the synthesized record");
+    let error = graph.commit_operation_checked(
+        key,
+        digest,
+        vec![],
+        batch("inside-scope"),
+        metadata(),
+        |_, prepared| {
+            if prepared.mutations.iter().any(|mutation| {
+                matches!(mutation, GraphMutation::NodeUpsert(node) if node.id == "outside-scope")
+            }) {
+                return Err(GraphStoreError::new("scope_rejected", "prepared node is outside scope"));
+            }
+            Ok(())
+        },
+    ).unwrap_err();
+    assert_eq!(error.code, "scope_rejected");
+    assert_eq!(graph.sync_cursor(), before);
+    assert!(graph
+        .lookup_committed_prepared_operation(key)
+        .unwrap()
+        .is_none());
+    assert!(graph.get_node("inside-scope").unwrap().is_none());
+    assert!(graph.get_node("outside-scope").unwrap().is_none());
+}
+
+#[test]
+fn initial_noop_establishes_an_empty_graph_at_a_recoverable_position() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut graph = RedCoreGraphStore::open(directory.path(), RedCoreOptions::default()).unwrap();
+    let key = Hash::of(b"initial zero-write request");
+    let digest = Hash::of(b"initial write changes no graph records");
+    let before = graph.sync_cursor();
+    let receipt = graph
+        .commit_operation_noop(key, digest, vec![], before, metadata())
+        .unwrap();
+    assert_eq!(receipt.operation.txn_id, 1);
+    assert_eq!(
+        receipt.position,
+        Some(OperationPosition {
+            sync_root: graph.sync_cursor().root,
+            graph_version: 0,
+            writes: 0,
+        })
+    );
+    assert_eq!(graph.stats().unwrap().nodes_total, 0);
+    let cursor = graph.sync_cursor();
+    drop(graph);
+    let graph = RedCoreGraphStore::open(directory.path(), RedCoreOptions::default()).unwrap();
+    assert_eq!(graph.sync_cursor(), cursor);
+    assert_eq!(
+        graph.lookup_committed_prepared_operation(key).unwrap(),
+        Some(receipt)
+    );
 }
 
 #[test]

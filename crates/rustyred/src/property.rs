@@ -1,4 +1,4 @@
-use rustyred_thg_core::symbolic::canonical_json;
+use rustyred_thg_core::{symbolic::canonical_json, GraphRead};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -36,8 +36,7 @@ impl Database {
     /// A non-object properties container returns `property_container_not_object`.
     pub fn get_node_property(&self, id: &str, property: &str) -> Result<PropertyRead, Error> {
         self.require_current_graph()?;
-        let node = self.engine().get_node(id).map_err(Error::from_storage)?;
-        read_property(node.as_ref(), property)
+        read_property(GraphRead::get_node(self.engine(), id), property)
     }
 }
 

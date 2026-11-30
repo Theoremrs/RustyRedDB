@@ -357,8 +357,8 @@ pub use graph_store::{
 pub use graph_store::{RedisGraphKeyspace, RedisGraphStore};
 pub use hash::Hash;
 pub use history_object_store::{
-    publish_history_interval, ChunkPublishDisposition, ChunkPublishReceipt, PublishByChunkHash,
-    S3CompatibleChunkPublisher,
+    publish_history_interval, ChunkPublicationError, ChunkPublishDisposition, ChunkPublishReceipt,
+    PublishByChunkHash, S3CompatibleChunkPublisher,
 };
 pub use intern::{InternerStats, Symbol};
 pub use journal::{JournalChunkStore, JournalCommitPolicy};
@@ -449,8 +449,8 @@ pub use narrative::{
 pub use node_state::{NodeStateBlock, NodeStateChannel};
 pub use object_store::content_hash_bytes;
 pub use object_store::{
-    ColdObjectStore, DiskObjectStore, InMemoryObjectStore, LoadedColdObject, LoadedColdPack,
-    PrivateManifestSlot, StagedRawPayload, UnifiedChunkStore,
+    ColdObjectStore, DiskObjectStore, InMemoryObjectStore, LegacyPackRestoreBudget,
+    LoadedColdObject, LoadedColdPack, PrivateManifestSlot, StagedRawPayload, UnifiedChunkStore,
 };
 pub use ordered::{
     EvictionFrontier, OrderedDesignation, OrderedIndex, OrderedIndexRegistry, OrderedMember,
@@ -590,9 +590,10 @@ pub use vector_batch::{
     ScopedVectorPoint, ScopedVectorQuery,
 };
 pub use vector_eval::{
-    filter_vector_candidates, vector_recall_against_exact, VectorFilterPolicy,
-    VectorIndexDefinition, VectorRecallReport, VectorSearchBackend, VectorSearchCandidate,
-    VectorSearchReceipt, VectorSearchWork,
+    filter_vector_candidates, vector_recall_against_exact, FencedVectorSearchReceipt,
+    VectorFilterPolicy, VectorIndexDefinition, VectorIndexFence, VectorRecallReport,
+    VectorSearchBackend, VectorSearchCandidate, VectorSearchCoverage, VectorSearchReceipt,
+    VectorSearchWork,
 };
 pub use vector_payload::{
     decode_legacy_vector_array, read_vector_property, write_vector_property, VectorPropertyRef,

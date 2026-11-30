@@ -15,7 +15,10 @@ cargo run --locked -p parts-catalog --example reserve-part -- reservations.rr
 The scenario starts with five bolts. Two requests each preview a reservation for
 three against the same database basis. The first prepared command commits and
 the second conflicts on its old basis. Requesting three again with a fresh
-operation ID on the new basis fails the stock check. A separate namespace can
+operation ID on the new basis fails the stock check. A preview leaves that ID
+available. Submitting the request records the stock refusal and its original
+reason without advancing the graph or emitting a fulfillment intent. A later
+restock can satisfy a new request. A separate namespace can
 then reserve one bolt using the same operation key as the first request. After reopening the
 database, retrying the first request with its original basis recovers the
 commit and result that recorded two bolts remaining. The current stock is one

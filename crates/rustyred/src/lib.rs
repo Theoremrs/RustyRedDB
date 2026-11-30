@@ -25,7 +25,8 @@ pub use changefeed::{
 };
 pub use command::{
     CommandCandidate, CommandDurability, CommandError, CommandOutcome, CommandReceipt,
-    CommandTransition, EmbeddedCommand, OperationId, PreparedCommand,
+    CommandRejectionReceipt, CommandResolution, CommandTransition, EmbeddedCommand, OperationId,
+    PreparedCommand,
 };
 pub use database::{Database, Inspection, MigrationReport};
 pub use error::{Error, ErrorBody, ErrorKind};

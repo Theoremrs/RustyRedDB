@@ -8600,6 +8600,121 @@ mod tests {
     }
 
     #[test]
+    fn legacy_pack_restore_admits_a_diamond_as_one_catalog_update() -> GraphStoreResult<()> {
+        use crate::object_store::{ColdObjectStore, DiskObjectStore, LegacyPackRestoreBudget};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = DiskObjectStore::open(directory.path())?;
+        let original = include_bytes!("../tests/fixtures/legacy_graph_v1_nonempty.json");
+        let original_commit = Hash::parse_prefixed(
+            "sha256:2e8e8fc9604ec441706df97823b49512148d8990b2fe9cd36d54996cbb18eac3",
+        )?;
+        let (left, left_bytes) = legacy_pack_branch(original, 124, &[original_commit])?;
+        let (right, right_bytes) = legacy_pack_branch(original, 125, &[original_commit])?;
+        let (tip, tip_bytes) = legacy_pack_branch(original, 126, &[left, right])?;
+        let sources = [
+            (original_commit, original.as_slice()),
+            (left, left_bytes.as_slice()),
+            (right, right_bytes.as_slice()),
+            (tip, tip_bytes.as_slice()),
+        ];
+        let packs_directory = directory.path().join("packs");
+        std::fs::create_dir(&packs_directory).unwrap();
+        let mut expected = BTreeMap::new();
+        let mut decoded_bytes = 0;
+        for (address, bytes) in sources {
+            let flat_name = format!("{}.json", address.to_prefixed().replace(':', "_"));
+            std::fs::write(packs_directory.join(flat_name), bytes).unwrap();
+            let migrated = migrate_legacy_graph_pack_v1(bytes, address, &expected)?;
+            expected.insert(address.to_prefixed(), migrated.new_pack.commit.commit_hash);
+            decoded_bytes += bytes.len();
+        }
+
+        let before = store.chunk_store().read_root()?;
+        for (max_packs, max_decoded_bytes, code) in [
+            (3, decoded_bytes, "legacy_graph_restore_pack_budget"),
+            (4, decoded_bytes - 1, "legacy_graph_restore_byte_budget"),
+        ] {
+            let limited = store
+                .clone()
+                .with_legacy_pack_restore_budget(LegacyPackRestoreBudget {
+                    max_packs,
+                    max_decoded_bytes,
+                });
+            assert_eq!(limited.preflight_pack_load(tip).unwrap_err().code, code);
+            assert_eq!(limited.load_pack(tip).unwrap_err().code, code);
+            assert_eq!(store.chunk_store().read_root()?, before);
+        }
+
+        let admitted = store
+            .clone()
+            .with_legacy_pack_restore_budget(LegacyPackRestoreBudget {
+                max_packs: 4,
+                max_decoded_bytes: decoded_bytes,
+            });
+        assert!(admitted.preflight_pack_load(tip)?);
+        assert_eq!(store.chunk_store().read_root()?, before);
+        admitted.install_before_catalog_commit_hook(|| {
+            Err(GraphStoreError::new(
+                "restore_commit_test",
+                "pre-commit fault",
+            ))
+        })?;
+        assert_eq!(
+            admitted.load_pack(tip).unwrap_err().code,
+            "restore_commit_test"
+        );
+        assert_eq!(store.chunk_store().read_root()?, before);
+        for &address in expected.values() {
+            assert!(store.get_pack(address)?.is_none());
+        }
+
+        let restored = admitted.load_pack(tip)?.expect("admitted legacy tip");
+        assert_eq!(restored.migrated_from, Some(tip));
+        assert_eq!(
+            restored.pack.commit.commit_hash,
+            expected[&tip.to_prefixed()]
+        );
+        assert_eq!(
+            restored.pack.commit.parent_commits,
+            vec![
+                expected[&left.to_prefixed()],
+                expected[&right.to_prefixed()]
+            ],
+        );
+        drop(admitted);
+        drop(store);
+        let reopened = DiskObjectStore::open(directory.path())?;
+        for &address in expected.values() {
+            assert!(reopened.get_pack(address)?.is_some());
+        }
+        Ok(())
+    }
+
+    fn legacy_pack_branch(
+        original: &[u8],
+        timestamp: u128,
+        parents: &[Hash],
+    ) -> GraphStoreResult<(Hash, Vec<u8>)> {
+        let fixture_error = |error: serde_json::Error| {
+            GraphStoreError::new("test_legacy_pack_fixture", error.to_string())
+        };
+        let mut pack: LegacyGraphPackV1 =
+            serde_json::from_slice(original).map_err(fixture_error)?;
+        pack.commit.timestamp_unix_ms = timestamp;
+        pack.commit.parent_commits = parents.iter().map(Hash::to_prefixed).collect();
+        let commit = legacy_v1_commit_hash(&pack.commit)?;
+        pack.commit.commit_hash = commit.to_prefixed();
+        pack.manifest.commit_hash = pack.commit.commit_hash.clone();
+        let capability = &mut pack.capabilities[0];
+        capability.body = serde_json::to_value(&pack.manifest).map_err(fixture_error)?;
+        capability.body.sort_all_objects();
+        capability.content_hash = legacy_v1_json_hash(&capability.body)?.to_prefixed();
+        let bytes = serde_json::to_vec(&pack).map_err(fixture_error)?;
+        Ok((commit, bytes))
+    }
+
+    #[test]
     fn commit_address_excludes_branch_object_count_and_compiler_metadata() -> GraphStoreResult<()> {
         let store = MemChunkStore::new();
         let tree = build_prolly_tree(&store, &[])?;

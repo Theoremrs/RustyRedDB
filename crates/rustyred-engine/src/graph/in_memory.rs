@@ -20,7 +20,7 @@ use crate::graph::footprint::{
     note_graph_memory_recompute, ordered_member_bytes, CommittedFootprint,
 };
 use crate::graph::index::{
-    indexed_properties, merge_candidates, numeric_property, property_index_token, sorted_values,
+    indexed_properties, numeric_property, property_index_token, sorted_values,
     string_property_index_token, validate_edge_shape,
 };
 use crate::graph::mutation::{
@@ -1053,9 +1053,13 @@ impl InMemoryGraphStore {
     }
 
     pub fn query_nodes(&self, query: NodeQuery) -> Vec<NodeRecord> {
-        let mut candidate_ids: Option<BTreeSet<String>> = None;
+        let mut indexes =
+            Vec::with_capacity(query.properties.len() + usize::from(query.label.is_some()));
         if let Some(label) = query.normalized_label() {
-            merge_candidates(&mut candidate_ids, self.label_index.get(&label).cloned());
+            let Some(ids) = self.label_index.get(&label) else {
+                return Vec::new();
+            };
+            indexes.push(ids);
         }
         for (key, value) in &query.properties {
             let key = key.trim();
@@ -1065,34 +1069,38 @@ impl InMemoryGraphStore {
             let Some(token) = property_index_token(value) else {
                 return Vec::new();
             };
-            merge_candidates(
-                &mut candidate_ids,
-                self.property_index.get(&(key.to_string(), token)).cloned(),
-            );
+            let Some(ids) = self.property_index.get(&(key.to_owned(), token)) else {
+                return Vec::new();
+            };
+            indexes.push(ids);
         }
 
-        let ids = candidate_ids.unwrap_or_else(|| {
-            self.nodes
-                .values()
-                .filter(|node| !node.tombstone)
-                .map(|node| node.id.clone())
-                .collect()
-        });
-        // Branch by `include_expired`: the audit path uses
-        // `get_node_including_expired` (skips TTL filter); the default
-        // path uses `get_node` (applies TTL filter via `node_is_expired`).
-        // Branching here keeps the hot path identical to pre-TTL behavior.
-        if query.include_expired {
-            ids.into_iter()
-                .filter_map(|id| self.get_node_including_expired(&id).cloned())
-                .take(query.bounded_limit())
-                .collect()
-        } else {
-            ids.into_iter()
-                .filter_map(|id| self.get_node(&id).cloned())
-                .take(query.bounded_limit())
-                .collect()
-        }
+        let visible = |id: &String| {
+            if query.include_expired {
+                self.get_node_including_expired(id)
+            } else {
+                self.get_node(id)
+            }
+        };
+        let limit = query.bounded_limit();
+        let Some((smallest, _)) = indexes.iter().enumerate().min_by_key(|(_, ids)| ids.len())
+        else {
+            return self
+                .nodes
+                .keys()
+                .filter_map(visible)
+                .take(limit)
+                .cloned()
+                .collect();
+        };
+        let candidates = indexes.swap_remove(smallest);
+        candidates
+            .iter()
+            .filter(|id| indexes.iter().all(|index| index.contains(*id)))
+            .filter_map(visible)
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     /// Read one stable, id-ordered label page without cloning the complete
@@ -2345,6 +2353,21 @@ impl GraphRead for InMemoryGraphStore {
 
     fn live_edge_records(&self) -> Vec<EdgeRecord> {
         self.live_edges_snapshot()
+    }
+
+    fn point_reads_match_enumeration(&self) -> bool {
+        true
+    }
+
+    fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        let now = now_ms();
+        Some(Box::new(self.nodes.values().filter(move |node| {
+            !node.tombstone && !node_is_expired(node, now)
+        })))
+    }
+
+    fn live_edge_refs(&self) -> Option<Box<dyn Iterator<Item = &EdgeRecord> + '_>> {
+        Some(Box::new(self.edges.values().filter(|edge| !edge.tombstone)))
     }
 
     fn node_ids_for_label(&self, label: &str) -> Vec<String> {

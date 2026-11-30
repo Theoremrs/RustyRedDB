@@ -26,7 +26,11 @@ Temporary lock state is the flock, not a second authoritative file. Do not copy 
 
 Reliable commands add the optional catalog root `operations` on first acceptance. The existing graph, RedCore and applicable secondary roots plus the new index root use one conditional catalog publication. The existing header, graph commit preimage and graph record encodings remain format 1 where previously defined. Ordinary legacy operations preserve the named-root map.
 
-The root is an existing ordered Prolly tree keyed by the canonical prefixed hash of the scoped operation. A leaf entry uses the existing node tag, a clear tombstone bit, and a hash of the receipt bytes. The receipt begins with ASCII `rustyred.operation`, a zero byte and version byte 1. Three raw 32-byte hashes follow (scoped key, request digest, accepted logical graph commit), followed by the big-endian u64 transaction number, big-endian u32 result length and that many result bytes. The local receipt references the logical graph commit, whose hash is independent of the receipt index. A pruned historical graph can keep its original command receipt. Compaction walks the operation index and verifies the bounded receipt bytes.
+The root is an existing ordered Prolly tree keyed by the canonical prefixed hash of the scoped operation. A leaf entry uses the existing node tag, a clear tombstone bit, and a hash of the receipt bytes. Each receipt begins with ASCII `rustyred.operation`, a zero byte and a version byte. Three raw 32-byte hashes follow (scoped key, request digest, accepted logical graph commit), then the big-endian u64 transaction number. Version 2 adds the original 32-byte sync root, big-endian u64 graph version and big-endian u64 write count at that position. Both versions finish with a big-endian u32 result length and that many result bytes. The result limit is 1 MiB. Version 1 remains readable and supplies its original acceptance without position fields.
+
+Prepared graph commands and explicit no-ops write version 2 through the exclusively opened native `.RR` or directory journal. An explicit no-op advances the durable transaction and records a distinct logical commit with zero changed keys and no graph event. It keeps the installed tree and graph version. An initial no-op establishes an empty tree. A matching retry returns the original receipt before checking the current basis. The logical commit hash is independent of the receipt index, so a pruned historical graph can keep its original command receipt. Compaction walks the operation index and verifies each typed record. Compactors refuse journals with receipt versions they cannot read.
+
+An embedded reducer may opt a deterministic domain-policy rejection into durable recording. The writer stores version 3 in the same operations tree through a conditional catalog publication. After the domain and version, version 3 stores the raw 32-byte scoped key and 32-byte request digest, a big-endian u16 code length and u32 message length, then both UTF-8 fields. Codes are 1–256 bytes and messages are at most 4096 bytes. This receipt has no graph transaction, logical commit or feed entry. `resolve_operation` gives the original acceptance or terminal rejection. Matching retries reuse that outcome and changed digests conflict. Malformed requests or transitions, stale bases and ordinary evaluation failures leave the identity unbound. Resolve uncertain publications on reopen. Fresh terminal rejection recording refuses paged v7 retention before staging any chunks, preserving the mounted file's existing rollback compatibility.
 
 The scoped key and request preimages each start with an ASCII domain and a zero byte. Each remaining field has an unsigned 64-bit big-endian byte length followed by its exact bytes.
 
@@ -36,6 +40,8 @@ The scoped key and request preimages each start with an ASCII domain and a zero 
 | `rustyred.command-request.v1` | Raw scoped key hash, UTF-8 expected database ID, big-endian u64 expected transaction, optional raw logical commit, optional raw logical tree root, one-byte record codec version, UTF-8 reducer name, big-endian u32 reducer version, raw argument digest |
 
 Absent hashes occupy zero-length fields. No receipt expiry, epoch reset, provider execution or cross-owner transaction is encoded. Older compaction walkers refuse the unknown root. Use a reader/writer that understands `operations` after the first command, and retain the accepted file and receipt history across any rollback. No automatic conversion of earlier databases is required.
+
+The low-level graph engine supports the same `operations` index on an exclusively opened directory journal. The caller supplies the operation key and request fingerprint for its own database authority. The engine checks the active journal and directory lock identities before lookup. The file-scoped `Database` command API continues to use the native file's embedded database identity.
 
 ## Native RedCore retention compatibility
 
@@ -52,3 +58,26 @@ A version 7 commit writes newly retained pages, removes expired page keys and pu
 Native files can carry an older request index in the optional `by_request` field of their history root. The history root and its Prolly index use their existing encodings. Each index key is a canonical prefixed hash. A live node-tagged entry points to a receipt with domain 19 and version 1 followed by canonical JSON. The receipt records the original fingerprint, response bytes, transaction, logical tree root, graph version and write count. The receipt carries no indexed key or canonical command identity.
 
 Standalone preserves this index when extending or restarting logical history. Compaction follows the typed index and receipt chunks even when the history containing the original graph revision has expired. The engine's mounted read API returns the original receipt through its legacy key. It has an 8 MiB index path budget and a 1 MiB response limit. Legacy receipt access observes the mounted view. Canonical commands continue to record acceptance in the `operations` catalog root.
+
+### Raw History pack index, version 1
+
+A namespace can store multiple uncompressed logical chunks in one immutable object. The manifest owner retains the SHA-256 address of a separate index. The existing content-addressed publisher stores both objects under its normal namespace prefix. Publishing an index does not advance a database revision.
+
+| Bytes | Value |
+| --- | --- |
+| 0–7 | ASCII `RRPACKI` followed by the version byte `0x01` |
+| 8–39 | Raw 32-byte SHA-256 of the complete physical pack |
+| 40–43 | Little-endian unsigned 32-bit number of unique logical chunks |
+| Next 40 bytes per entry | Raw 32-byte logical SHA-256 followed by its uncompressed length as a little-endian unsigned 64-bit integer |
+
+Entries are strictly ordered by raw logical digest. The physical pack concatenates their original bytes in that same order, without separators or padding. An entry begins at the checked sum of all preceding lengths. An empty logical chunk is valid. An empty index, duplicate digest, unsupported version, or trailing index data is invalid. Readers verify the index digest before parsing and the individual logical digest after a bounded range read.
+
+This profile admits up to 4,096 input chunks and 64 MiB per pack, including repeated inputs when enforcing the publisher's work budget. Identical duplicate inputs share one entry. The batch reader admits at most 64 chunk IDs and checks the entire requested byte budget before issuing a range request. A partial upload may leave unreferenced immutable objects. The manifest owner retains accepted objects and resolves publication separately.
+
+## Legacy cold records
+
+The cold-store importer reads historical JSON objects and graph packs. The SHA-256-qualified files contain Zstandard records. The older flat files accept raw JSON or Zstandard. The reader caps each encoded record at 65 MiB and each decoded record and decoder window at 64 MiB, matching the native journal's chunk budgets. Legacy addresses and graph commitments are checked before importing a record. The original files remain available for rollback.
+
+A v1 pack restore admits up to 1,024 distinct packs and 128 MiB of decoded input across the tip and its ancestors. Shared ancestors count once. Once validation succeeds, the importer publishes the entire ancestry in one object-index catalog update. An operator can choose higher limits with `DiskObjectStore::with_legacy_pack_restore_budget`. That setting retains the per-record limits and the maximum parent depth of 256.
+
+A cold-store facade opened with a legacy directory requires bounded chunk reads for typed objects and packs. The backing store admits the catalog, its named roots, the object index and typed payloads before fetching their bytes. Backends without that capability return an explicit error.

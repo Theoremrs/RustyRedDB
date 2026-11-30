@@ -2,8 +2,8 @@ use rustyred_thg_core::graph_store::PreparedGraphBatch;
 use rustyred_thg_core::hash::Hash;
 
 use super::{
-    request_digest, validate_name, validate_upsert_size, CommandError, CommandOutcome,
-    CommandReceipt, CommandTransition, EmbeddedCommand, OperationId,
+    replay_operation, request_digest, validate_name, validate_upsert_size, CommandError,
+    CommandOutcome, CommandReceipt, CommandTransition, EmbeddedCommand, OperationId,
 };
 use crate::{Database, DatabaseBasis, DatabaseValue, Error, ErrorKind, GraphMutation, NodeRecord};
 
@@ -133,7 +133,14 @@ impl Database {
             )));
         }
         let value = self.current_command_value(Some(expected))?;
-        let transition = self.evaluate_and_prepare(id, &value, command, true)?;
+        let evaluated = command.evaluate(&value, id).map_err(|error| {
+            if error.kind == ErrorKind::CommitOutcomeUnknown {
+                CommandError::OutcomeUnknown(error)
+            } else {
+                CommandError::Rejected(error)
+            }
+        })?;
+        let transition = self.prepare_evaluated(id, &value, command, evaluated, true)?;
         Ok(PreparedCommand {
             basis: expected.clone(),
             operation: id.clone(),
@@ -179,20 +186,11 @@ impl Database {
         key: Hash,
         digest: Hash,
     ) -> Result<Option<CommandReceipt>, CommandError> {
-        let stored = self
-            .engine()
-            .lookup_committed_operation(key)
-            .map_err(|error| CommandError::OutcomeUnknown(Error::from_storage(error)))?;
-        match stored {
-            Some(stored) if stored.request_digest != digest => {
-                Err(CommandError::Conflict(Error::new(
-                    ErrorKind::Storage,
-                    "redcore_operation_conflict",
-                    "operation already accepted a different request",
-                )))
-            }
-            _ => Ok(stored.map(|stored| CommandReceipt::from_stored(database_id, id, stored))),
-        }
+        self.engine()
+            .lookup_committed_operation_resolution(key)
+            .map_err(|error| CommandError::OutcomeUnknown(Error::from_storage(error)))?
+            .map(|stored| replay_operation(database_id, id, digest, stored))
+            .transpose()
     }
 
     pub(super) fn current_command_value(
@@ -206,17 +204,15 @@ impl Database {
         Ok(value)
     }
 
-    pub(super) fn evaluate_and_prepare<C: EmbeddedCommand>(
+    pub(super) fn prepare_evaluated<C: EmbeddedCommand>(
         &self,
         id: &OperationId,
         value: &DatabaseValue,
         command: &C,
+        evaluated: CommandTransition,
         require_previewable: bool,
     ) -> Result<PreparedTransition, CommandError> {
-        let (batch, result) = command
-            .evaluate(value, id)
-            .and_then(CommandTransition::into_batch)
-            .map_err(CommandError::Rejected)?;
+        let (batch, result) = evaluated.into_batch().map_err(CommandError::Rejected)?;
         let graph = self
             .engine()
             .prepare_operation_batch(batch, require_previewable)
