@@ -15,6 +15,36 @@ enum FixtureLayout {
     TooManyEntries,
 }
 
+#[test]
+fn v7_rejects_terminal_receipt_publication_without_rewriting() -> GraphStoreResult<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("terminal-v7.RR");
+    v7_fixture(&path, FixtureLayout::V7)?;
+    let bytes = std::fs::read(&path).unwrap();
+    let file = RustyRed::open(&path, &DeviceId::new("v7 terminal test"))?;
+    let mut graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default())?;
+    let expected = graph.sync_cursor();
+    let key = Hash::of(b"v7 refusal");
+    let error = graph
+        .record_operation_rejection(
+            key,
+            expected,
+            StoredOperationRejection {
+                request_digest: Hash::of(b"request rejected"),
+                code: "test_policy".into(),
+                message: "the request failed a terminal domain rule".into(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "redcore_terminal_rejection_v7_unsupported");
+    assert!(graph.lookup_committed_operation_resolution(key)?.is_none());
+    assert_eq!(graph.sync_cursor(), expected);
+    drop(graph);
+    drop(file);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    Ok(())
+}
+
 /// Create a synthetic native file using the v5 writer, then change only the
 /// RedCore state's retention layout using the on-disk v7 wire fields.
 fn v7_fixture(
