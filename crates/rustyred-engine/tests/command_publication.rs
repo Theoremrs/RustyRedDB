@@ -10,6 +10,7 @@ use rustyred_thg_core::chunk_store::{
 use rustyred_thg_core::graph_history::GraphCommitMetadata;
 use rustyred_thg_core::graph_store::{
     GraphBatchPreparer, GraphStoreError, OperationPosition, RedCoreGraphStore, RedCoreOptions,
+    StoredOperationRejection, StoredOperationResolution, StoredPreparedOperation,
     MAX_OPERATION_RESULT_BYTES,
 };
 use rustyred_thg_core::hash::Hash;
@@ -38,6 +39,88 @@ fn metadata() -> GraphCommitMetadata {
         message: "exercise prepared publication".to_owned(),
         timestamp_unix_ms: 1,
     }
+}
+
+#[test]
+fn terminal_observation_cannot_replace_prior_v1_or_v2_acceptance() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut graph = RedCoreGraphStore::open(directory.path(), RedCoreOptions::default()).unwrap();
+    let initial = graph.sync_cursor();
+    let digest = Hash::of(b"same original command");
+    let v1 = Hash::of(b"v1 key");
+    let v2 = Hash::of(b"v2 key");
+    let first = graph
+        .commit_operation(v1, digest, vec![1], batch("first"))
+        .unwrap();
+    let second = graph
+        .commit_operation_noop(v2, digest, vec![2], graph.sync_cursor(), metadata())
+        .unwrap();
+    let current = graph.sync_cursor();
+    let original = StoredOperationRejection {
+        request_digest: digest,
+        code: "policy_refusal".into(),
+        message: "an incompatible refusal".into(),
+    };
+    for (key, expected) in [
+        (
+            v1,
+            StoredPreparedOperation {
+                operation: first,
+                position: None,
+            },
+        ),
+        (v2, second),
+    ] {
+        assert_eq!(
+            graph
+                .record_operation_rejection(key, initial, original.clone())
+                .unwrap(),
+            StoredOperationResolution::Accepted(expected),
+        );
+        let different = StoredOperationRejection {
+            request_digest: Hash::of(b"a changed command"),
+            ..original.clone()
+        };
+        assert_eq!(
+            graph
+                .record_operation_rejection(key, current, different)
+                .unwrap_err()
+                .code,
+            "redcore_operation_conflict",
+        );
+    }
+
+    let rejected = Hash::of(b"terminal refusal key");
+    assert_eq!(
+        graph
+            .record_operation_rejection(rejected, current, original.clone())
+            .unwrap(),
+        StoredOperationResolution::Rejected(original),
+    );
+    assert_eq!(
+        graph.lookup_committed_operation(rejected).unwrap_err().code,
+        "redcore_operation_terminal_rejection",
+    );
+    assert_eq!(
+        graph
+            .commit_operation(rejected, digest, Vec::new(), batch("rejected"))
+            .unwrap_err()
+            .code,
+        "redcore_operation_terminal_rejection",
+    );
+    assert_eq!(
+        graph
+            .commit_operation(
+                rejected,
+                Hash::of(b"changed rejected request"),
+                Vec::new(),
+                batch("rejected")
+            )
+            .unwrap_err()
+            .code,
+        "redcore_operation_conflict",
+    );
+    assert_eq!(graph.sync_cursor(), current);
 }
 
 #[test]

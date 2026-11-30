@@ -17,8 +17,8 @@ mod query;
 mod value;
 
 pub use command::{
-    CommandDurability, CommandError, CommandOutcome, CommandReceipt, CommandTransition,
-    EmbeddedCommand, OperationId,
+    CommandDurability, CommandError, CommandOutcome, CommandReceipt, CommandRejectionReceipt,
+    CommandResolution, CommandTransition, EmbeddedCommand, OperationId,
 };
 pub use database::{Database, Inspection, MigrationReport};
 pub use error::{Error, ErrorBody, ErrorKind};

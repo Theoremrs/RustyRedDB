@@ -2,7 +2,10 @@
 
 use std::{error, fmt, io};
 
-use rustyred_thg_core::{graph_store::StoredOperation, hash::Hash};
+use rustyred_thg_core::{
+    graph_store::{StoredOperation, StoredOperationRejection, StoredOperationResolution},
+    hash::Hash,
+};
 use serde::Serialize;
 
 use crate::{
@@ -90,6 +93,14 @@ pub trait EmbeddedCommand {
     /// Evaluate the candidate state without network, clock or other effects.
     fn evaluate(&self, value: &DatabaseValue, id: &OperationId)
         -> Result<CommandTransition, Error>;
+
+    /// Identify a deterministic domain-policy refusal returned by `evaluate`
+    /// that should bind this request permanently. Only storage-kind domain
+    /// errors are eligible. Syntax, resource, freshness, and uncertain errors
+    /// remain retryable according to their own contracts.
+    fn is_terminal_rejection(&self, _error: &Error) -> bool {
+        false
+    }
 }
 
 /// One embedded graph transaction. Store external work as an intent record in
@@ -176,6 +187,59 @@ impl CommandReceipt {
     }
 }
 
+/// Durable evidence that an exact request was refused by a terminal policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct CommandRejectionReceipt {
+    pub database_id: String,
+    pub operation: OperationId,
+    pub request_digest: Hash,
+    pub code: String,
+    pub message: String,
+}
+
+impl CommandRejectionReceipt {
+    fn into_error(self) -> Error {
+        Error::new(ErrorKind::Storage, self.code, self.message)
+    }
+}
+
+/// The outcome bound to an operation identity by the native writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CommandResolution {
+    Accepted(CommandReceipt),
+    Rejected(CommandRejectionReceipt),
+}
+
+impl CommandResolution {
+    fn from_stored(
+        db: &str,
+        id: &OperationId,
+        stored: StoredOperationResolution,
+    ) -> Result<Self, Error> {
+        match stored {
+            StoredOperationResolution::Accepted(receipt) => Ok(Self::Accepted(
+                CommandReceipt::from_stored(db, id, receipt.operation),
+            )),
+            StoredOperationResolution::Rejected(rejection) => {
+                Ok(Self::Rejected(CommandRejectionReceipt {
+                    database_id: db.to_owned(),
+                    operation: id.clone(),
+                    request_digest: rejection.request_digest,
+                    code: rejection.code,
+                    message: rejection.message,
+                }))
+            }
+            _ => Err(Error::new(
+                ErrorKind::Storage,
+                "redcore_operation_integrity",
+                "unrecognized operation resolution",
+            )),
+        }
+    }
+}
+
 /// Both outcomes are accepted. A maintenance fault belongs to this invocation.
 /// Resolve the durable receipt by identity and reconcile maintenance separately.
 #[derive(Clone, Debug, PartialEq)]
@@ -202,7 +266,8 @@ impl CommandOutcome {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum CommandError {
-    /// This attempt did not publish. Carries the validation or storage code.
+    /// The command produced no domain write. A recorded terminal rejection
+    /// returns its original reason.
     Rejected(Error),
     /// Expected basis differs or this key already belongs to another request.
     Conflict(Error),
@@ -284,22 +349,54 @@ fn request_digest(
     )
 }
 
+fn replay_operation(
+    db: &str,
+    id: &OperationId,
+    digest: Hash,
+    stored: StoredOperationResolution,
+) -> Result<CommandOutcome, CommandError> {
+    if stored.request_digest() != digest {
+        return Err(CommandError::Conflict(Error::new(
+            ErrorKind::Storage,
+            "redcore_operation_conflict",
+            "operation is already bound to a different request",
+        )));
+    }
+    match CommandResolution::from_stored(db, id, stored).map_err(CommandError::OutcomeUnknown)? {
+        CommandResolution::Accepted(receipt) => Ok(CommandOutcome::Committed(receipt)),
+        CommandResolution::Rejected(rejection) => {
+            Err(CommandError::Rejected(rejection.into_error()))
+        }
+    }
+}
+
 impl Database {
-    /// Read acceptance evidence through the exclusive writer. An authoritative
-    /// miss on a healthy writer permits a fresh attempt. Reader snapshots and
-    /// other backends refuse resolution. A damaged/uncertain index is an error.
+    /// Read acceptance evidence through the exclusive writer. A terminal
+    /// rejection is returned as its original error. Use `resolve_operation`
+    /// to distinguish a recorded rejection from a read failure.
     pub fn lookup_operation(&self, id: &OperationId) -> Result<Option<CommandReceipt>, Error> {
-        let db = self.reliable_writer_id()?;
-        self.engine()
-            .lookup_committed_operation(id.scoped_key(db))
-            .map(|stored| stored.map(|op| CommandReceipt::from_stored(db, id, op)))
-            .map_err(Error::from_storage)
+        match self.resolve_operation(id)? {
+            Some(CommandResolution::Accepted(receipt)) => Ok(Some(receipt)),
+            Some(CommandResolution::Rejected(rejection)) => Err(rejection.into_error()),
+            None => Ok(None),
+        }
     }
 
-    /// Apply one reliable local command or return its original accepted receipt.
+    /// Resolve the operation through the exclusive native writer. A healthy
+    /// authoritative miss permits a fresh attempt. An uncertain journal or
+    /// unreadable receipt returns an error.
+    pub fn resolve_operation(&self, id: &OperationId) -> Result<Option<CommandResolution>, Error> {
+        let db = self.reliable_writer_id()?;
+        self.engine()
+            .lookup_committed_operation_resolution(id.scoped_key(db))
+            .map_err(Error::from_storage)?
+            .map(|stored| CommandResolution::from_stored(db, id, stored))
+            .transpose()
+    }
+
+    /// Apply one reliable local command or return its original recorded outcome.
     /// The expected basis is part of the request, including on retries.
-    /// Only acceptance allocates a durable receipt. Use a fresh ID when changing
-    /// a command after a known rejection. Accepted keys have no time expiry.
+    /// Accepted and terminally rejected keys have no time expiry.
     pub fn commit_command<C: EmbeddedCommand>(
         &mut self,
         id: &OperationId,
@@ -318,19 +415,10 @@ impl Database {
         );
         if let Some(stored) = self
             .engine()
-            .lookup_committed_operation(key)
+            .lookup_committed_operation_resolution(key)
             .map_err(|e| CommandError::OutcomeUnknown(Error::from_storage(e)))?
         {
-            if stored.request_digest != digest {
-                return Err(CommandError::Conflict(Error::new(
-                    ErrorKind::Storage,
-                    "redcore_operation_conflict",
-                    "operation already accepted a different request",
-                )));
-            }
-            return Ok(CommandOutcome::Committed(CommandReceipt::from_stored(
-                db, id, stored,
-            )));
+            return replay_operation(db, id, digest, stored);
         }
 
         let value = self.value().map_err(CommandError::Rejected)?;
@@ -341,10 +429,34 @@ impl Database {
                 "the expected database basis differs from the current writer",
             )));
         }
-        let transition = command
-            .evaluate(&value, id)
-            .map_err(CommandError::Rejected)?;
+        let observed = self.engine().sync_cursor();
+        let evaluated = command.evaluate(&value, id);
         drop(value);
+        let transition = match evaluated {
+            Ok(transition) => transition,
+            Err(error) if error.kind == ErrorKind::CommitOutcomeUnknown => {
+                return Err(CommandError::OutcomeUnknown(error));
+            }
+            Err(error)
+                if error.kind == ErrorKind::Storage && command.is_terminal_rejection(&error) =>
+            {
+                let stored = self
+                    .engine_mut()
+                    .map_err(CommandError::Rejected)?
+                    .record_operation_rejection(
+                        key,
+                        observed,
+                        StoredOperationRejection {
+                            request_digest: digest,
+                            code: error.code,
+                            message: error.message,
+                        },
+                    )
+                    .map_err(CommandError::publication)?;
+                return replay_operation(expected.database_id(), id, digest, stored);
+            }
+            Err(error) => return Err(CommandError::Rejected(error)),
+        };
         let (mutations, result) = transition.into_batch().map_err(CommandError::Rejected)?;
         let mut stored = self
             .engine_mut()
