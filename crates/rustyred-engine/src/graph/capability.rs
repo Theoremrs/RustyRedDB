@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::graph::attribution::GraphStats;
-use crate::graph::error::GraphStoreResult;
+use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::graph::mutation::{ConditionalNodePropertyUpdate, GraphMutationBatch, GraphWriteResult};
 use crate::graph::query::{NeighborHit, NeighborQuery, NodeQuery};
 use crate::graph::record::{Direction, EdgeRecord, NodeRecord};
@@ -22,6 +23,19 @@ pub trait GraphRead {
 
     fn get_node_record_including_tombstone(&self, id: &str) -> Option<NodeRecord> {
         self.get_node_record(id)
+    }
+
+    /// Return the stored version of a node that has not been tombstoned,
+    /// including one whose TTL has expired.
+    fn stored_node_version(&self, id: &str) -> Option<u64> {
+        self.get_node(id)
+            .filter(|node| !node.tombstone)
+            .map(|node| node.version)
+            .or_else(|| {
+                self.get_node_record_including_tombstone(id)
+                    .filter(|node| !node.tombstone)
+                    .map(|node| node.version)
+            })
     }
 
     fn has_historical_node_id(&self, id: &str) -> bool {
@@ -174,6 +188,10 @@ where
         T::get_node_record_including_tombstone(*self, id)
     }
 
+    fn stored_node_version(&self, id: &str) -> Option<u64> {
+        T::stored_node_version(*self, id)
+    }
+
     fn has_historical_node_id(&self, id: &str) -> bool {
         T::has_historical_node_id(*self, id)
     }
@@ -265,6 +283,14 @@ impl GraphRead for GraphSnapshot {
 
     fn get_node_record_including_tombstone(&self, id: &str) -> Option<NodeRecord> {
         self.nodes.iter().find(|node| node.id == id).cloned()
+    }
+
+    fn stored_node_version(&self, id: &str) -> Option<u64> {
+        self.nodes
+            .iter()
+            .find(|node| node.id == id)
+            .filter(|node| !node.tombstone)
+            .map(|node| node.version)
     }
 
     fn has_historical_node_id(&self, id: &str) -> bool {
@@ -481,6 +507,26 @@ pub trait GraphAtomic {
         conditions: Vec<ConditionalNodePropertyUpdate>,
         batch: GraphMutationBatch,
     ) -> GraphStoreResult<bool>;
+
+    /// Commit a batch only if every expected node version holds under the writer's
+    /// exclusive access. See [`crate::node_versions_hold`] for condition semantics.
+    ///
+    /// Returns `Ok(false)` on a mismatch with no batch effects. An unsupported
+    /// adapter must fail before reading or writing.
+    fn commit_node_version_batch_atomic(
+        &mut self,
+        _expected: &BTreeMap<String, u64>,
+        _batch: GraphMutationBatch,
+    ) -> GraphStoreResult<bool> {
+        Err(node_version_batch_unsupported())
+    }
+}
+
+pub(crate) fn node_version_batch_unsupported() -> GraphStoreError {
+    GraphStoreError::new(
+        "node_version_batch_unsupported",
+        "this graph writer does not support atomic node-version batches",
+    )
 }
 
 /// First-class TTL capability.

@@ -76,14 +76,16 @@ pub use crate::command_receipt::{
 pub use crate::graph::error::{GraphStoreError, GraphStoreResult};
 pub use crate::graph::in_memory::InMemoryGraphStore;
 pub use crate::graph::mutation::{
-    ConditionalNodePropertyUpdate, GraphMutation, GraphMutationBatch, GraphTransaction,
-    GraphWriteResult, RecordedRedCoreMutation, RecordedRedCoreMutationBatch,
+    node_versions_hold, ConditionalNodePropertyUpdate, GraphMutation, GraphMutationBatch,
+    GraphTransaction, GraphWriteResult, RecordedRedCoreMutation, RecordedRedCoreMutationBatch,
+    ABSENT_NODE_VERSION,
 };
 pub use crate::graph::query::{NeighborHit, NeighborQuery, NodeQuery};
 pub use crate::graph::record::{Direction, EdgeRecord, EpistemicType, NodeRecord, Provenance};
 pub use crate::graph::temporal::{edge_time_interval, node_time_interval, TimeInterval};
 pub use crate::memory_document::MemoryDocumentQuery;
 
+use crate::graph::capability::node_version_batch_unsupported;
 use crate::graph::error::{is_recoverable_orphan_edge, vector_pin_cleanup_error};
 pub(crate) use crate::graph::in_memory::MAX_RESIDENT_HISTORICAL_NODE_IDS;
 use crate::graph::index::validate_edge_shape;
@@ -3365,15 +3367,7 @@ impl RedCoreGraphStore {
             None
         };
 
-        let graph_state = accepted_catalog
-            .as_ref()
-            .and_then(|(_, catalog)| catalog.get(ROOT_NAME_REDCORE));
-        if graph_state != self.catalog_graph_state {
-            return Err(GraphStoreError::new(
-                "redcore_operation_reopen_required",
-                "accepted native graph state advanced outside this writer. Reopen before making further changes",
-            ));
-        }
+        self.ensure_catalog_matches_graph(accepted_catalog.as_ref())?;
         Ok(OperationRequest::Unbound {
             prior_index,
             prior_catalog: accepted_catalog.map(|(address, _)| address),
@@ -3381,12 +3375,32 @@ impl RedCoreGraphStore {
     }
 
     fn operation_catalog(&self) -> GraphStoreResult<Option<(Hash, RootCatalog)>> {
-        let unsupported = || {
+        self.exclusive_writer_catalog(|| {
             GraphStoreError::new(
                 "redcore_operation_unsupported",
                 "durable operations require an exclusively opened native file or directory journal",
             )
-        };
+        })
+    }
+
+    fn ensure_catalog_matches_graph(
+        &self,
+        catalog: Option<&(Hash, RootCatalog)>,
+    ) -> GraphStoreResult<()> {
+        let graph_state = catalog.and_then(|(_, catalog)| catalog.get(ROOT_NAME_REDCORE));
+        if graph_state != self.catalog_graph_state {
+            return Err(GraphStoreError::new(
+                "redcore_operation_reopen_required",
+                "accepted native graph state advanced outside this writer. Reopen before making further changes",
+            ));
+        }
+        Ok(())
+    }
+
+    fn exclusive_writer_catalog(
+        &self,
+        unsupported: fn() -> GraphStoreError,
+    ) -> GraphStoreResult<Option<(Hash, RootCatalog)>> {
         let writer = self.journal_graph_writer.as_ref().ok_or_else(unsupported)?;
         if !self.native_operation_authority {
             let (journal, directory_lock) = self
@@ -4600,6 +4614,78 @@ impl RedCoreGraphStore {
         let transaction =
             self.commit_prepared_batch_internal(prepared, None, false, metadata.as_ref(), None)?;
         Ok((transaction, committed))
+    }
+
+    /// Commit only if all node version conditions hold. Returns `Ok(false)`
+    /// before preparing the batch when any condition fails.
+    ///
+    /// See [`node_versions_hold`] for absence and TTL semantics. Requires an
+    /// owned in-memory graph or an exclusively opened native journal. A
+    /// publication error can require reopening to learn the committed state.
+    pub fn commit_batch_if_node_versions(
+        &mut self,
+        expected_node_versions: &BTreeMap<String, u64>,
+        batch: GraphMutationBatch,
+    ) -> GraphStoreResult<bool> {
+        let Some(prepared) = self.prepare_node_version_batch(expected_node_versions, batch)? else {
+            return Ok(false);
+        };
+        self.commit_node_version_batch(prepared, None)?;
+        Ok(true)
+    }
+
+    /// Commit a guarded batch after checking its final prepared mutations.
+    ///
+    /// A version mismatch returns `Ok(None)` without running the preparer or
+    /// `check`. A matching batch still honors its own expected graph root and
+    /// ordinary publication errors. On success the result contains the
+    /// committed transaction and prepared batch.
+    pub fn commit_batch_if_node_versions_checked(
+        &mut self,
+        expected_node_versions: &BTreeMap<String, u64>,
+        batch: GraphMutationBatch,
+        metadata: Option<GraphCommitMetadata>,
+        check: impl FnOnce(&Self, &GraphMutationBatch) -> GraphStoreResult<()>,
+    ) -> GraphStoreResult<Option<(GraphTransaction, GraphMutationBatch)>> {
+        let Some(prepared) = self.prepare_node_version_batch(expected_node_versions, batch)? else {
+            return Ok(None);
+        };
+        check(self, prepared.batch())?;
+        let committed = prepared.batch().clone();
+        let transaction = self.commit_node_version_batch(prepared, metadata.as_ref())?;
+        Ok(Some((transaction, committed)))
+    }
+
+    fn prepare_node_version_batch(
+        &self,
+        expected_node_versions: &BTreeMap<String, u64>,
+        batch: GraphMutationBatch,
+    ) -> GraphStoreResult<Option<PreparedGraphBatch>> {
+        self.ensure_graph_mirror_usable()?;
+        if self.data_dir.is_some() || self.injected_chunk_store {
+            let catalog = self.exclusive_writer_catalog(node_version_batch_unsupported)?;
+            self.ensure_catalog_matches_graph(catalog.as_ref())?;
+        }
+        if !node_versions_hold(self, expected_node_versions) {
+            return Ok(None);
+        }
+        self.prepare_batch(batch).map(Some)
+    }
+
+    fn commit_node_version_batch(
+        &mut self,
+        prepared: PreparedGraphBatch,
+        metadata: Option<&GraphCommitMetadata>,
+    ) -> GraphStoreResult<GraphTransaction> {
+        let prior_state = self.catalog_graph_state;
+        let result = self.commit_prepared_batch_internal(prepared, None, true, metadata, None);
+        if let Err(error) = &result {
+            if self.catalog_graph_state != prior_state {
+                // A known publication can fail before installing the resident mutations.
+                self.operation_mirror_failure = Some(error.clone());
+            }
+        }
+        result
     }
 
     fn commit_batch_if_version_internal(
@@ -8123,6 +8209,14 @@ impl GraphAtomic for RedCoreGraphStore {
     ) -> GraphStoreResult<bool> {
         RedCoreGraphStore::commit_conditional_batch_atomic(self, conditions, batch)
     }
+
+    fn commit_node_version_batch_atomic(
+        &mut self,
+        expected: &BTreeMap<String, u64>,
+        batch: GraphMutationBatch,
+    ) -> GraphStoreResult<bool> {
+        self.commit_batch_if_node_versions(expected, batch)
+    }
 }
 
 impl GraphRead for RedCoreGraphStore {
@@ -8138,6 +8232,10 @@ impl GraphRead for RedCoreGraphStore {
 
     fn get_node_record_including_tombstone(&self, id: &str) -> Option<NodeRecord> {
         self.store.get_node_record_including_tombstone(id)
+    }
+
+    fn stored_node_version(&self, id: &str) -> Option<u64> {
+        self.store.stored_node_version(id)
     }
 
     fn has_historical_node_id(&self, id: &str) -> bool {
@@ -8635,6 +8733,10 @@ mod graph_retention_tests;
 #[cfg(test)]
 #[path = "graph_preparation_tests.rs"]
 mod graph_preparation_tests;
+
+#[cfg(all(test, unix))]
+#[path = "graph_node_version_tests.rs"]
+mod graph_node_version_tests;
 
 #[cfg(all(test, feature = "tantivy"))]
 #[path = "graph_fulltext_tests.rs"]

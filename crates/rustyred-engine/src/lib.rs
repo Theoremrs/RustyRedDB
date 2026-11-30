@@ -325,8 +325,9 @@ pub use graph::in_memory::InMemoryGraphStore;
 #[allow(deprecated)]
 pub use graph::louvain_communities;
 pub use graph::mutation::{
-    ConditionalNodePropertyUpdate, GraphMutation, GraphMutationBatch, GraphTransaction,
-    GraphWriteResult, RecordedRedCoreMutation, RecordedRedCoreMutationBatch,
+    node_versions_hold, ConditionalNodePropertyUpdate, GraphMutation, GraphMutationBatch,
+    GraphTransaction, GraphWriteResult, RecordedRedCoreMutation, RecordedRedCoreMutationBatch,
+    ABSENT_NODE_VERSION,
 };
 pub use graph::query::{NeighborHit, NeighborQuery, NodeQuery};
 pub use graph::record::{
