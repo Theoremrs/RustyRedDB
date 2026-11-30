@@ -277,6 +277,7 @@ fn indexed_relational_query_allocations_follow_matching_rows() {
         requested_bytes(|| {
             let result = execute_query(&lens, query).unwrap();
             assert_eq!(result.rows.len(), 1);
+            assert_eq!(result.rows[0].values["i.id"].as_str(), Some("hot"));
             assert!(result.trace.used_roaring_bitmaps);
             assert_eq!(result.trace.full_relation_scans, 0);
             assert_eq!(result.trace.bitmap_intersections, 1);
