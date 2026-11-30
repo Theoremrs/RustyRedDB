@@ -34,7 +34,9 @@ UFCS gotcha: `RedCoreGraphStore` and `RedisGraphStore` define inherent `get_node
 - Versioned graph: `versioned_graph.rs` (`build_prolly_tree`, `compile_graph_pack`, `checkout_graph_version`, `diff_graph_snapshots`, `merge_graph_snapshots`, `GraphCommit`, refs/branches default `main`).
 - CRDT: `crdt/` (`join_delta`, `diff_since`, `Hlc`, `VersionVector`, `StampedBatch`, `JoinReport`).
 - Streams: `stream.rs` (`StreamLog`, `StreamRegistry`, live-tail events).
-- Plugins: `plugin.rs` (`RustyRedPlugin`, `PluginRegistry`, on-demand compute, the twin of hooks).
+- Plugins: `plugin.rs` (`RustyRedPlugin`, `PluginRegistry`, on-demand compute and hooks).
+  [Versioned extension conformance](../../docs/extension-conformance.md) describes
+  exact operator pins, roles and the gate for optional algebra rewrites.
 - Instant KG: `instant_kg.rs` (`HarnessInstantKg`, code KG ingest plus impact).
 
 ## Symbolic engines and hooks
