@@ -1,10 +1,11 @@
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use rustyred_thg_core::graph_history::PinnedGraphHead;
 use rustyred_thg_core::hash::Hash;
 use rustyred_thg_core::journal::JournalReadLease;
-use rustyred_thg_core::rr_file::RR_MAX_DATABASE_ID_LEN;
+use rustyred_thg_core::rr_file::{RustyRed, RR_MAX_DATABASE_ID_LEN};
 use rustyred_thg_core::versioned_graph::GRAPH_PAYLOAD_FORMAT_VERSION;
 use rustyred_thg_core::{EdgeRecord, NodeRecord};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -68,8 +69,9 @@ fn deserialize_database_id<'de, D: Deserializer<'de>>(decoder: D) -> Result<Data
 /// Point reads load the required graph tree pages and at most one record.
 /// Each lookup allows up to 4 MiB of chunk data and returns
 /// `chunk_read_bound_refused` if that limit would be exceeded.
-/// Clones share a read lease that protects the journal from compaction and
-/// holds the writer claim even after the original database handle is dropped.
+/// Clones share their source's retention. A writer-captured value protects
+/// the journal from compaction and holds the writer claim after the original
+/// database handle drops. A cold value retains the read-only file descriptor.
 /// Keep a [`DatabaseBasis`] alone when only the revision identity is needed.
 #[derive(Clone)]
 pub struct DatabaseValue {
@@ -79,7 +81,7 @@ pub struct DatabaseValue {
 struct DatabaseValueInner {
     basis: DatabaseBasis,
     revision: Option<PinnedGraphHead>,
-    _lease: JournalReadLease,
+    _lease: Option<JournalReadLease>,
 }
 
 impl fmt::Debug for DatabaseValue {
@@ -93,11 +95,36 @@ impl fmt::Debug for DatabaseValue {
 
 impl DatabaseValue {
     pub(crate) const POINT_READ_BYTE_LIMIT: usize = 4 * 1024 * 1024;
+    const SNAPSHOT_METADATA_BYTE_LIMIT: usize = 4 * 1024 * 1024;
+
+    /// Open an accepted graph basis without mounting a resident graph.
+    ///
+    /// Requires a Unix filesystem with advisory locks and atomic rename. A
+    /// shared lock excludes writers during a strict journal scan. An active
+    /// writer returns `rr_writer_held`. Opening reads the file and indexes up
+    /// to 65,536 distinct chunks, including unreferenced chunks. A file over that
+    /// limit returns `chunk_store_snapshot_index_limit`.
+    ///
+    /// The scan checks journal frames with up to 64 MiB of stored and decoded
+    /// payload each, plus 51 bytes of framing on disk. Validation may hold
+    /// multiple buffers and reads directly named roots during the scan. The
+    /// selected catalog and RedCore state then have a 4 MiB limit each when
+    /// resolving the basis. Later reads use the captured descriptor while
+    /// writers may append, prune history and compact.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let (database_id, revision) = RustyRed::open_graph_snapshot(
+            path,
+            Self::SNAPSHOT_METADATA_BYTE_LIMIT,
+            Self::POINT_READ_BYTE_LIMIT,
+        )
+        .map_err(Error::from_storage)?;
+        Ok(Self::new(&database_id, revision, None))
+    }
 
     pub(crate) fn new(
         database_id: &DatabaseId,
         revision: Option<PinnedGraphHead>,
-        lease: JournalReadLease,
+        lease: Option<JournalReadLease>,
     ) -> Self {
         let roots = revision.as_ref();
         let basis = DatabaseBasis {

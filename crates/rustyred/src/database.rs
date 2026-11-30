@@ -265,7 +265,7 @@ impl Database {
             .graph
             .pin_graph_head(DatabaseValue::POINT_READ_BYTE_LIMIT)
             .map_err(Error::from_storage)?;
-        Ok(DatabaseValue::new(file.database(), revision, lease))
+        Ok(DatabaseValue::new(file.database(), revision, Some(lease)))
     }
 
     pub(crate) fn reliable_writer_id(&self) -> Result<&str, Error> {

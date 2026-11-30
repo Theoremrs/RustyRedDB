@@ -33,6 +33,8 @@ const MAX_DECODED_PAYLOAD: usize = 64 * 1024 * 1024;
 // Zstd's incompressible-frame overhead is small. This bound leaves room for it
 // while preventing a corrupt u32 length from causing an unbounded allocation.
 const MAX_ENCODED_PAYLOAD: usize = MAX_DECODED_PAYLOAD + 1024 * 1024;
+#[cfg(unix)]
+const MAX_QUIESCENT_SNAPSHOT_CHUNKS: usize = 65_536;
 // A receipt lookup reads one catalog and follows the assigned operation index.
 // Its catalog budget avoids loading large unrelated named-root payloads.
 const MAX_OPERATION_CATALOG_BYTES: usize = 64 * 1024;
@@ -483,19 +485,43 @@ impl JournalChunkStore {
         let path = path
             .canonicalize()
             .map_err(|error| journal_io("resolve read-only journal path", error))?;
-        let syncer: Arc<dyn SyncStrategy> = Arc::new(SystemSync);
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .open(&path)
             .map_err(|error| journal_io("open read-only journal", error))?;
+        Self::open_read_only_file(path, file, body_offset, ScanMode::ReadOnly)
+            .map(|(store, _)| store)
+    }
 
-        let (index, chunk_lengths, committed) = scan_journal(
-            &mut file,
-            &path,
-            syncer.as_ref(),
+    /// Capture the strict journal index on the already-locked native file.
+    /// The returned reader retains the same descriptor after the lock drops.
+    #[cfg(unix)]
+    pub(crate) fn open_quiescent_reader(
+        path: &Path,
+        file: File,
+        body_offset: u64,
+    ) -> GraphStoreResult<(Self, Option<Hash>)> {
+        verify_open_file_identity(&file, path, "journal")?;
+        Self::open_read_only_file(
+            path.to_path_buf(),
+            file,
             body_offset,
-            ScanMode::ReadOnly,
-        )?;
+            ScanMode::QuiescentSnapshot {
+                max_distinct_chunks: MAX_QUIESCENT_SNAPSHOT_CHUNKS,
+            },
+        )
+    }
+
+    fn open_read_only_file(
+        path: PathBuf,
+        mut file: File,
+        body_offset: u64,
+        mode: ScanMode,
+    ) -> GraphStoreResult<(Self, Option<Hash>)> {
+        let syncer: Arc<dyn SyncStrategy> = Arc::new(SystemSync);
+        let (index, chunk_lengths, committed) =
+            scan_journal(&mut file, &path, syncer.as_ref(), body_offset, mode)?;
+        let recovered_root = committed.as_ref().map(|committed| committed.root);
         let mut state = JournalState {
             file,
             body_offset,
@@ -522,8 +548,12 @@ impl JournalChunkStore {
         if let Some(committed) = state.committed.clone() {
             validate_catalog_in_state(&mut state, committed.root)?;
         }
+        if matches!(mode, ScanMode::QuiescentSnapshot { .. }) {
+            FileExt::unlock(&state.file)
+                .map_err(|error| journal_io("release retained read lock", error))?;
+        }
 
-        Ok(Self {
+        let store = Self {
             inner: Arc::new(JournalInner {
                 path,
                 _lock: None,
@@ -533,7 +563,8 @@ impl JournalChunkStore {
                 graph_writer: std::sync::atomic::AtomicBool::new(false),
                 caller_claim: None,
             }),
-        })
+        };
+        Ok((store, recovered_root))
     }
 
     /// Open an existing bare journal without claiming ownership, repairing,
@@ -1773,6 +1804,15 @@ enum ScanMode {
     ReadOnly,
     /// Validate every physical frame without repairing or ignoring a suffix.
     InventoryCheck,
+    /// Strict read-only capture with an index capacity limit.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    QuiescentSnapshot { max_distinct_chunks: usize },
+}
+
+impl ScanMode {
+    fn requires_complete_frames(self) -> bool {
+        matches!(self, Self::InventoryCheck | Self::QuiescentSnapshot { .. })
+    }
 }
 
 fn scan_journal(
@@ -1819,6 +1859,17 @@ fn scan_journal(
                                 )));
                             }
                         } else {
+                            match mode {
+                                ScanMode::QuiescentSnapshot {
+                                    max_distinct_chunks,
+                                } if index.len() >= max_distinct_chunks => {
+                                    return Err(GraphStoreError::new(
+                                        "chunk_store_snapshot_index_limit",
+                                        format!("snapshot journal exceeds {max_distinct_chunks} distinct chunks"),
+                                    ));
+                                }
+                                _ => {}
+                            }
                             index.insert(frame.address, RecordLocation { offset });
                             chunk_lengths.insert(
                                 frame.address,
@@ -1857,7 +1908,7 @@ fn scan_journal(
                 offset = next;
             }
             Err(FrameReadError::Partial) => {
-                if mode == ScanMode::InventoryCheck {
+                if mode.requires_complete_frames() {
                     return Err(GraphStoreError::new(
                         "chunk_store_inventory_torn_tail",
                         format!("physical frame at offset {offset} is incomplete"),
@@ -1874,7 +1925,7 @@ fn scan_journal(
                 break;
             }
             Err(FrameReadError::BadCrc { frame_len }) => {
-                if mode == ScanMode::InventoryCheck {
+                if mode.requires_complete_frames() {
                     return Err(GraphStoreError::new(
                         "chunk_store_inventory_bad_crc_tail",
                         format!("physical frame at offset {offset} has a bad CRC"),
@@ -1904,7 +1955,7 @@ fn scan_journal(
                 break;
             }
             Err(FrameReadError::ZeroedHeader) => {
-                if mode == ScanMode::InventoryCheck {
+                if mode.requires_complete_frames() {
                     return Err(GraphStoreError::new(
                         "chunk_store_inventory_zero_hole_tail",
                         format!("physical frame at offset {offset} has a zeroed header"),
@@ -2969,6 +3020,38 @@ mod tests {
             let _ = fs::remove_file(&self.path);
             let _ = fs::remove_file(self.path.with_extension("lock"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quiescent_scan_counts_distinct_chunks_at_its_index_limit() {
+        let journal = TestJournal::new("quiescent-index-limit");
+        let mut target = File::create(&journal.path).unwrap();
+        for bytes in [b"one", b"two", b"one"] {
+            let frame = encode_frame(RecordKind::Chunk, Hash::of(bytes), bytes).unwrap();
+            target.write_all(&frame).unwrap();
+        }
+        drop(target);
+
+        let open = |max_distinct_chunks| {
+            let file = File::open(&journal.path).unwrap();
+            FileExt::try_lock_shared(&file).unwrap();
+            JournalChunkStore::open_read_only_file(
+                journal.path.clone(),
+                file,
+                0,
+                ScanMode::QuiescentSnapshot {
+                    max_distinct_chunks,
+                },
+            )
+        };
+        let (snapshot, recovered_root) = open(2).unwrap();
+        assert_eq!(recovered_root, None);
+        assert_eq!(snapshot.chunk_count().unwrap(), 2);
+        assert_eq!(
+            open(1).unwrap_err().code,
+            "chunk_store_snapshot_index_limit"
+        );
     }
 
     fn chunk_store_meta(version: u64) -> CommitMeta {
