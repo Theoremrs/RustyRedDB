@@ -147,15 +147,15 @@ pub fn inventory_semantic_file(
         let catalog = RootCatalog::from_bytes(&required(store.as_ref(), root)?)?;
         report.named_roots = catalog.roots().clone();
         if let Some(state_address) = catalog.get(ROOT_NAME_REDCORE) {
-            let (_, payload_root, _, designations) = decode_redcore_reachability_state(
+            let state = decode_redcore_reachability_state(
                 state_address,
                 &required(store.as_ref(), state_address)?,
             )?;
-            report.vector_designations = designations;
+            report.vector_designations = state.vector_designations;
             let mut reader = ProllyReader::new(store.as_ref());
             let tree = GraphProllyTree {
-                root: payload_root,
-                entries_total: reader.read(payload_root)?.entries_total(),
+                root: state.payload_root,
+                entries_total: reader.read(state.payload_root)?.entries_total(),
             };
             current_records.extend(
                 collect_tree_entries(store.as_ref(), &tree)?
@@ -188,7 +188,9 @@ pub fn inventory_semantic_file(
         Ok(chunks) => chunks,
         Err(error) if error.code.starts_with("chunk_store_inventory_") => {
             report.physical_catalog_complete = false;
-            report.diagnostics.push(format!("physical_catalog:{}", error.code));
+            report
+                .diagnostics
+                .push(format!("physical_catalog:{}", error.code));
             store.observed_physical_chunks()?
         }
         Err(error) => return Err(error),
@@ -199,9 +201,8 @@ pub fn inventory_semantic_file(
         // Diagnostic candidate sniffing is explicitly untrusted. Only a full
         // canonical decoder can label the chunk as a graph payload. An opaque
         // payload sharing this first byte stays opaque, with a diagnostic.
-        if let Ok((_, _, _, mut designations)) = decode_redcore_reachability_state(address, &bytes)
-        {
-            designations.sort_by(|a, b| {
+        if let Ok(mut state) = decode_redcore_reachability_state(address, &bytes) {
+            state.vector_designations.sort_by(|a, b| {
                 (&a.label, &a.property, a.dimension).cmp(&(&b.label, &b.property, b.dimension))
             });
             report
@@ -209,7 +210,7 @@ pub fn inventory_semantic_file(
                 .push(VectorRegistryObservation {
                     state_address: address,
                     current_registry: report.named_roots.get(ROOT_NAME_REDCORE) == Some(&address),
-                    designations,
+                    designations: state.vector_designations,
                 });
             interpretation = "canonical_redcore_registry".to_owned();
         }
@@ -992,27 +993,42 @@ mod tests {
             .unwrap();
         let before = std::fs::read(&path).unwrap();
         let entries_before: BTreeSet<_> = std::fs::read_dir(directory.path())
-            .unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
         let report = inventory_semantic_file(&path, InventoryFileKind::BareJournal).unwrap();
         assert!(!report.physical_catalog_complete);
         assert!(!report.semantic_classification_complete);
         assert_eq!(report.physical_chunks.len(), 1);
-        assert!(report.diagnostics.iter().any(|reason|
-            reason == "physical_catalog:chunk_store_inventory_torn_tail"));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|reason| reason == "physical_catalog:chunk_store_inventory_torn_tail"));
         assert_eq!(before, std::fs::read(&path).unwrap());
-        assert_eq!(entries_before, std::fs::read_dir(directory.path())
-            .unwrap().map(|entry| entry.unwrap().file_name()).collect());
+        assert_eq!(
+            entries_before,
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect()
+        );
         // Secondary readers can still consume the safe prefix. Inventory must
         // neither repair the tail nor turn that prefix into complete coverage.
         let reader = JournalChunkStore::open_read_only(&path).unwrap();
         assert!(reader.get(Hash::of(b"fixture")).unwrap().is_some());
-        assert_eq!(reader.physical_chunks().unwrap_err().code,
-            "chunk_store_inventory_torn_tail");
+        assert_eq!(
+            reader.physical_chunks().unwrap_err().code,
+            "chunk_store_inventory_torn_tail"
+        );
         let relocated_directory = tempfile::tempdir().unwrap();
         let relocated = relocated_directory.path().join("relocated.journal");
         std::fs::write(&relocated, &before).unwrap();
-        let moved_report = inventory_semantic_file(&relocated, InventoryFileKind::BareJournal).unwrap();
-        assert_eq!(report.fingerprint().unwrap(), moved_report.fingerprint().unwrap());
+        let moved_report =
+            inventory_semantic_file(&relocated, InventoryFileKind::BareJournal).unwrap();
+        assert_eq!(
+            report.fingerprint().unwrap(),
+            moved_report.fingerprint().unwrap()
+        );
         assert_eq!(before, std::fs::read(&relocated).unwrap());
     }
 }

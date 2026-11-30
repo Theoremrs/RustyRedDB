@@ -16,9 +16,7 @@ use crate::CONTROL_EVENT_LABEL;
 // the code lands in `graph_store::tests` and `super` is `graph_store`, which
 // carries none of these names. `graph/in_memory.rs` imports the same set the
 // same way.
-use crate::graph::snapshot::{
-    serialized_json_bytes, BorrowedGraphSnapshot, EdgeValues, MapValues,
-};
+use crate::graph::snapshot::{serialized_json_bytes, BorrowedGraphSnapshot, EdgeValues, MapValues};
 use crate::reachability::{
     compact_committed_reachable, walk_committed_reachable, CoreReachabilityCodec,
 };
@@ -28,13 +26,13 @@ use crate::versioned_graph::{graph_payload_address, GraphPayloadRecord};
 use serde_json::json;
 
 use super::{
-    legacy_redcore_artifact_names, sanitize_tenant_segment,
-    BorrowedRedCoreSnapshotEnvelope, ConditionalNodePropertyUpdate, Direction, EdgeRecord,
-    GraphMutation, GraphMutationBatch, GraphRead, GraphSnapshot, GraphStore, GraphStoreResult,
-    GraphVectorPayloadAccess, InMemoryGraphStore, JournalCommitPolicy,
-    MemoryDocumentQuery, NeighborQuery, NodeQuery, NodeRecord, RedCoreDurability,
-    RedCoreGraphStore, RedCoreMutation, RedCoreOptions, RedCoreSnapshotEnvelope, VectorDesignation,
-    VectorIndex, VectorIndexShape, REDCORE_GROUP_COMMIT_MAX_WAIT, REDCORE_MANIFEST_VERSION,
+    legacy_redcore_artifact_names, sanitize_tenant_segment, BorrowedRedCoreSnapshotEnvelope,
+    ConditionalNodePropertyUpdate, Direction, EdgeRecord, GraphMutation, GraphMutationBatch,
+    GraphRead, GraphSnapshot, GraphStore, GraphStoreResult, GraphVectorPayloadAccess,
+    InMemoryGraphStore, JournalCommitPolicy, MemoryDocumentQuery, NeighborQuery, NodeQuery,
+    NodeRecord, RedCoreDurability, RedCoreGraphStore, RedCoreMutation, RedCoreOptions,
+    RedCoreSnapshotEnvelope, VectorDesignation, VectorIndex, VectorIndexShape,
+    REDCORE_GROUP_COMMIT_MAX_WAIT, REDCORE_MANIFEST_VERSION,
 };
 use super::{serialize_vector_fallback_reasons, VectorSearchBackend};
 
@@ -284,21 +282,22 @@ fn redcore_reachability_decoder_returns_only_physical_tree_roots() {
         historical_node_history_complete: true,
         vector_designations: Vec::new(),
         ordered_designations: Vec::new(),
-        mutation_log: crate::mutation_log::MutationLog::genesis(),
+        mutation_log: super::JournalMutationLog::Inline(crate::mutation_log::MutationLog::genesis()),
         history_root: None,
     };
     let bytes = state.to_bytes().unwrap();
     let address = crate::hash::Hash::of(&bytes);
 
-    assert_eq!(
-        super::decode_redcore_reachability_roots(address, &bytes).unwrap(),
-        (logical_root, payload_root, Some(historical_root))
-    );
+    let roots = super::decode_redcore_reachability_state(address, &bytes).unwrap();
+    assert_eq!(roots.logical_root, logical_root);
+    assert_eq!(roots.payload_root, payload_root);
+    assert_eq!(roots.historical_root, Some(historical_root));
+    assert!(roots.mutation_pages.is_none());
     assert_ne!(logical_commit, logical_root);
     assert_ne!(logical_commit, payload_root);
     assert_ne!(logical_commit, historical_root);
 
-    let error = super::decode_redcore_reachability_roots(
+    let error = super::decode_redcore_reachability_state(
         crate::hash::Hash::of(b"wrong state address"),
         &bytes,
     )
@@ -309,7 +308,7 @@ fn redcore_reachability_decoder_returns_only_physical_tree_roots() {
     unsupported[1] = unsupported[1].wrapping_add(1);
     let unsupported_address = crate::hash::Hash::of(&unsupported);
     let error =
-        super::decode_redcore_reachability_roots(unsupported_address, &unsupported).unwrap_err();
+        super::decode_redcore_reachability_state(unsupported_address, &unsupported).unwrap_err();
     assert_eq!(error.code, "redcore_journal_state_format_mismatch");
 }
 
@@ -392,7 +391,7 @@ fn redcore_journal_state_v2_decodes_and_v3_size_is_history_cardinality_independe
         historical_node_history_complete: true,
         vector_designations: Vec::new(),
         ordered_designations: Vec::new(),
-        mutation_log: crate::mutation_log::MutationLog::genesis(),
+        mutation_log: super::JournalMutationLog::Inline(crate::mutation_log::MutationLog::genesis()),
         history_root: None,
     };
 
@@ -2684,12 +2683,18 @@ fn assert_footprint_matches_oracle(store: &InMemoryGraphStore, step: &str) {
 #[test]
 fn committed_snapshot_term_matches_the_serialized_snapshot() {
     let mut store = InMemoryGraphStore::new();
-    assert_eq!(store.committed_snapshot_bytes(), measured_snapshot_bytes(&store));
+    assert_eq!(
+        store.committed_snapshot_bytes(),
+        measured_snapshot_bytes(&store)
+    );
 
     store
         .upsert_node(NodeRecord::new("node:a", ["Person"], json!({})))
         .unwrap();
-    assert_eq!(store.committed_snapshot_bytes(), measured_snapshot_bytes(&store));
+    assert_eq!(
+        store.committed_snapshot_bytes(),
+        measured_snapshot_bytes(&store)
+    );
 
     store
         .upsert_node(NodeRecord::new(
@@ -2707,7 +2712,10 @@ fn committed_snapshot_term_matches_the_serialized_snapshot() {
             json!({}),
         ))
         .unwrap();
-    assert_eq!(store.committed_snapshot_bytes(), measured_snapshot_bytes(&store));
+    assert_eq!(
+        store.committed_snapshot_bytes(),
+        measured_snapshot_bytes(&store)
+    );
 
     // Enough writes to push the graph version past one digit, plus a tombstone:
     // both change the framing the snapshot writer emits.
@@ -2721,8 +2729,14 @@ fn committed_snapshot_term_matches_the_serialized_snapshot() {
             .unwrap();
     }
     store.apply_logical_node_delete("node:b").unwrap();
-    assert!(store.version >= 10, "framing must be checked with a multi-digit version");
-    assert_eq!(store.committed_snapshot_bytes(), measured_snapshot_bytes(&store));
+    assert!(
+        store.version >= 10,
+        "framing must be checked with a multi-digit version"
+    );
+    assert_eq!(
+        store.committed_snapshot_bytes(),
+        measured_snapshot_bytes(&store)
+    );
 }
 
 #[test]
@@ -2840,7 +2854,9 @@ fn committed_footprint_matches_the_recompute_oracle_across_mutations() {
         ))
         .unwrap();
     assert_footprint_matches_oracle(&store, "pre-designation vector array");
-    store.designate_vector_property("Person", "embedding", 2).unwrap();
+    store
+        .designate_vector_property("Person", "embedding", 2)
+        .unwrap();
     assert_footprint_matches_oracle(&store, "vector designation and legacy migration");
     store
         .upsert_node(NodeRecord::new(
@@ -2850,7 +2866,9 @@ fn committed_footprint_matches_the_recompute_oracle_across_mutations() {
         ))
         .unwrap();
     assert_footprint_matches_oracle(&store, "vector-designated property insert");
-    store.index_vector("node:a", "embedding", &[0.1, 0.9]).unwrap();
+    store
+        .index_vector("node:a", "embedding", &[0.1, 0.9])
+        .unwrap();
     assert_footprint_matches_oracle(&store, "direct vector index insert");
 
     // Tombstones stay in the snapshot but leave every index.
@@ -3094,9 +3112,14 @@ fn reopened_and_rebuilt_store_accounts_the_same_as_the_source() {
     // byte, which is what makes the maintained counters comparable across a
     // restart.
     let source_ordered_bytes = crate::graph::in_memory::ordered_index_bytes(&store.ordered_indexes);
-    assert!(source_ordered_bytes > 0, "the fixture must hold ordered entries");
+    assert!(
+        source_ordered_bytes > 0,
+        "the fixture must hold ordered entries"
+    );
     assert_eq!(
-        reopened.estimated_memory_bytes().saturating_add(source_ordered_bytes),
+        reopened
+            .estimated_memory_bytes()
+            .saturating_add(source_ordered_bytes),
         source_bytes,
         "a reopened store must account identically to its source apart from ordered designations"
     );

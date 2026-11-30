@@ -4404,6 +4404,79 @@ fn collect_reachable_staged_delta(
     Ok(())
 }
 
+/// Remove an ordered prefix from a physical index. The cut rewrites the
+/// boundary spine while preserving all fully retained child descriptors.
+pub(crate) fn drop_tree_prefix(
+    store: &dyn ChunkStore,
+    tree: &GraphProllyTree,
+    first_key: &str,
+) -> GraphStoreResult<GraphProllyTree> {
+    let mut reader = ProllyReader::new(store);
+    let root = reader.read(tree.root)?;
+    validate_declared_tree_count(tree, &root)?;
+    let original = GraphTreeChild {
+        hash: tree.root,
+        first_key: root.first_key().to_owned(),
+        last_key: root.last_key().to_owned(),
+        entries_total: tree.entries_total,
+    };
+    let cut = drop_tree_prefix_at(store, &mut reader, original, first_key, 0)?;
+    let Some(cut) = cut else {
+        return build_prolly_tree_from_entries(store, Vec::new());
+    };
+    Ok(GraphProllyTree {
+        root: collapse_unary_root(store, cut.hash)?,
+        entries_total: cut.entries_total,
+    })
+}
+
+fn drop_tree_prefix_at(
+    store: &dyn ChunkStore,
+    reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
+    child: GraphTreeChild,
+    first_key: &str,
+    depth: usize,
+) -> GraphStoreResult<Option<GraphTreeChild>> {
+    if child.last_key.as_str() < first_key {
+        return Ok(None);
+    }
+    if child.first_key.as_str() >= first_key {
+        return Ok(Some(child));
+    }
+    if depth > MAX_REPOSITORY_TREE_DEPTH {
+        return Err(GraphStoreError::new(
+            "graph_repository_depth_exceeded",
+            "physical prefix cut exceeds the Prolly depth limit",
+        ));
+    }
+    let node = reader.read(child.hash)?;
+    let next = match node.as_ref() {
+        StoredProllyNode::Leaf(entries) => {
+            let start = entries.partition_point(|entry| entry.key.as_str() < first_key);
+            make_leaf_node(entries[start..].to_vec())?
+        }
+        StoredProllyNode::Parent(children) => {
+            let start = children.partition_point(|child| child.last_key.as_str() < first_key);
+            let mut retained = children[start..].to_vec();
+            if let Some(boundary) = retained.first_mut() {
+                let retained_boundary =
+                    drop_tree_prefix_at(store, reader, boundary.clone(), first_key, depth + 1)?
+                        .ok_or_else(|| {
+                            GraphStoreError::new(
+                            "graph_tree_child_descriptor_mismatch",
+                            "index child declared the cut boundary but contained no retained key",
+                        )
+                        })?;
+                *boundary = retained_boundary;
+            }
+            // Persisted node bytes carry child descriptors, not level.
+            make_parent_node(1, retained)?
+        }
+    };
+    persist_tree_nodes_untracked(store, std::slice::from_ref(&next))?;
+    child_descriptor(&next).map(Some)
+}
+
 /// Apply upserts by fetching only their leaf windows and root spines. Every
 /// unchanged subtree is reused by the address already present in its parent
 /// descriptor; its chunk is never fetched or cloned.
@@ -6458,10 +6531,36 @@ pub(crate) fn collect_tree_entries(
     store: &dyn ChunkStore,
     tree: &GraphProllyTree,
 ) -> GraphStoreResult<Vec<GraphTreeEntry>> {
+    collect_tree_entries_with_reader(&mut ProllyReader::new(store), tree)
+}
+
+pub(crate) fn collect_tree_entries_bounded(
+    store: &dyn ChunkStore,
+    tree: &GraphProllyTree,
+    byte_limit: usize,
+    validate_node: fn(&StoredProllyNode) -> GraphStoreResult<()>,
+) -> GraphStoreResult<(Vec<GraphTreeEntry>, usize)> {
     let mut reader = ProllyReader::new(store);
+    reader.byte_limit = Some(byte_limit);
+    reader.validate_node = Some(validate_node);
+    let entries = collect_tree_entries_with_reader(&mut reader, tree)?;
+    Ok((entries, reader.metrics().bytes_fetched))
+}
+
+fn collect_tree_entries_with_reader(
+    reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
+    tree: &GraphProllyTree,
+) -> GraphStoreResult<Vec<GraphTreeEntry>> {
     let mut entries = Vec::with_capacity(tree.entries_total);
     let mut visited = HashSet::new();
-    collect_tree_entries_at_depth(&mut reader, tree.root, 0, &mut visited, &mut entries)?;
+    collect_tree_entries_at_depth(
+        reader,
+        tree.root,
+        0,
+        &mut visited,
+        &mut entries,
+        tree.entries_total,
+    )?;
     if entries.len() != tree.entries_total {
         return Err(GraphStoreError::new(
             "graph_tree_entry_count_mismatch",
@@ -6482,11 +6581,18 @@ fn collect_tree_entries_at_depth(
     depth: usize,
     visited: &mut HashSet<Hash>,
     out: &mut Vec<GraphTreeEntry>,
+    max_entries: usize,
 ) -> GraphStoreResult<(String, String, usize)> {
     guard_repository_tree_visit(&address, depth, visited)?;
     let node = reader.read(address)?;
     match node.as_ref() {
         StoredProllyNode::Leaf(entries) => {
+            if entries.len() > max_entries - out.len() {
+                return Err(GraphStoreError::new(
+                    "graph_tree_entry_count_mismatch",
+                    "traversal encountered more entries than the tree descriptor declares",
+                ));
+            }
             out.extend(entries.iter().cloned());
             Ok((
                 node.first_key().to_string(),
@@ -6497,8 +6603,14 @@ fn collect_tree_entries_at_depth(
         StoredProllyNode::Parent(children) => {
             let mut total = 0usize;
             for child in children {
-                let (first_key, last_key, entries_total) =
-                    collect_tree_entries_at_depth(reader, child.hash, depth + 1, visited, out)?;
+                let (first_key, last_key, entries_total) = collect_tree_entries_at_depth(
+                    reader,
+                    child.hash,
+                    depth + 1,
+                    visited,
+                    out,
+                    max_entries,
+                )?;
                 if first_key != child.first_key
                     || last_key != child.last_key
                     || entries_total != child.entries_total
