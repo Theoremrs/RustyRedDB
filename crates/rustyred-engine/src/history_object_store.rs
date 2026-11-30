@@ -360,3 +360,6 @@ fn object_store_error(error: impl ToString) -> GraphStoreError {
 
 #[cfg(test)]
 mod tests;
+
+mod raw_pack;
+pub use raw_pack::RawPackIndex;
