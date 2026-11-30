@@ -15,8 +15,8 @@ use crate::object_store::UnifiedChunkStore;
 use crate::ordered::OrderedDesignation;
 use crate::versioned_graph::{
     build_prolly_tree_from_entries, build_prolly_tree_incremental, canonical_commit_preimage,
-    graph_payload_at, graph_tree_entry, graph_tree_range, GraphCommit, GraphObjectKind,
-    GraphPayloadRecord, GraphProllyTree, GraphTreeEntry,
+    graph_payload_at, graph_payload_at_with_limit, graph_tree_entry, graph_tree_range, GraphCommit,
+    GraphObjectKind, GraphPayloadRecord, GraphProllyTree, GraphTreeEntry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -183,9 +183,7 @@ fn load(store: &dyn ChunkStore, address: Hash) -> GraphStoreResult<Arc<[u8]>> {
 }
 
 fn validate_roots(roots: &GraphRevisionRoots) -> GraphStoreResult<()> {
-    if roots.logical_tree.entries_total != roots.payload_tree.entries_total {
-        return Err(invalid("history logical and payload counts differ"));
-    }
+    validate_root_pair(&roots.logical_tree, &roots.payload_tree)?;
     if !roots.vector_designations.windows(2).all(|p| {
         (&p[0].label, &p[0].property, p[0].dimension)
             < (&p[1].label, &p[1].property, p[1].dimension)
@@ -195,6 +193,16 @@ fn validate_roots(roots: &GraphRevisionRoots) -> GraphStoreResult<()> {
         .all(|p| (&p[0].label, &p[0].property) < (&p[1].label, &p[1].property))
     {
         return Err(invalid("history designations must be sorted and unique"));
+    }
+    Ok(())
+}
+
+fn validate_root_pair(
+    logical: &GraphProllyTree,
+    payload: &GraphProllyTree,
+) -> GraphStoreResult<()> {
+    if logical.entries_total != payload.entries_total {
+        return Err(invalid("history logical and payload counts differ"));
     }
     Ok(())
 }
@@ -775,6 +783,92 @@ impl PinnedGraphHistory {
     }
 }
 
+/// Published graph descriptors for point reads at one accepted transaction.
+/// Callers hold the underlying store's reclamation lease for this view.
+pub struct PinnedGraphHead {
+    store: Arc<dyn UnifiedChunkStore>,
+    transaction: u64,
+    logical_commit: Hash,
+    logical_tree: GraphProllyTree,
+    payload_tree: GraphProllyTree,
+    graph_version: u64,
+    point_read_byte_limit: usize,
+}
+
+impl PinnedGraphHead {
+    pub(crate) fn new(
+        store: Arc<dyn UnifiedChunkStore>,
+        transaction: u64,
+        commit: &GraphCommit,
+        logical_tree: &GraphProllyTree,
+        payload_tree: &GraphProllyTree,
+        point_read_byte_limit: usize,
+    ) -> GraphStoreResult<Self> {
+        validate_root_pair(logical_tree, payload_tree)?;
+        Ok(Self {
+            store,
+            transaction,
+            logical_commit: commit.commit_hash,
+            logical_tree: logical_tree.clone(),
+            payload_tree: payload_tree.clone(),
+            graph_version: commit.graph_version,
+            point_read_byte_limit,
+        })
+    }
+
+    /// The accepted transaction number.
+    pub fn transaction(&self) -> u64 {
+        self.transaction
+    }
+
+    /// The logical graph commit associated with the captured transaction.
+    pub fn logical_commit(&self) -> Hash {
+        self.logical_commit
+    }
+
+    /// The logical graph tree address at the captured transaction.
+    pub fn logical_root(&self) -> Hash {
+        self.logical_tree.root
+    }
+
+    /// Read a node from the captured root using its chunk read budget.
+    pub fn get_node(&self, id: &str) -> GraphStoreResult<Option<NodeRecord>> {
+        point_node(self.record(&format!("node/{id}"))?)
+    }
+
+    /// Read an edge from the captured root using its chunk read budget.
+    pub fn get_edge(&self, id: &str) -> GraphStoreResult<Option<EdgeRecord>> {
+        point_edge(self.record(&format!("edge/{id}"))?)
+    }
+
+    fn record(&self, key: &str) -> GraphStoreResult<Option<GraphPayloadRecord>> {
+        graph_payload_at_with_limit(
+            self.store.as_chunk_store(),
+            &self.logical_tree,
+            &self.payload_tree,
+            self.graph_version,
+            key,
+            Some(self.point_read_byte_limit),
+        )
+    }
+}
+
+fn point_node(record: Option<GraphPayloadRecord>) -> GraphStoreResult<Option<NodeRecord>> {
+    match record {
+        Some(GraphPayloadRecord::Node(node)) => Ok(Some(node)),
+        None => Ok(None),
+        _ => Err(invalid("node key returned edge payload")),
+    }
+}
+
+fn point_edge(record: Option<GraphPayloadRecord>) -> GraphStoreResult<Option<EdgeRecord>> {
+    match record {
+        Some(GraphPayloadRecord::Edge(edge)) => Ok(Some(edge)),
+        None => Ok(None),
+        _ => Err(invalid("edge key returned node payload")),
+    }
+}
+
 #[derive(Clone)]
 pub struct PinnedGraphRevision {
     store: Arc<dyn UnifiedChunkStore>,
@@ -798,18 +892,10 @@ impl PinnedGraphRevision {
         self.commit.as_ref().map(|commit| commit.timestamp_unix_ms)
     }
     pub fn get_node(&self, id: &str) -> GraphStoreResult<Option<NodeRecord>> {
-        match self.record(&format!("node/{id}"))? {
-            Some(GraphPayloadRecord::Node(node)) => Ok(Some(node)),
-            None => Ok(None),
-            _ => Err(invalid("node key returned edge payload")),
-        }
+        point_node(self.record(&format!("node/{id}"))?)
     }
     pub fn get_edge(&self, id: &str) -> GraphStoreResult<Option<EdgeRecord>> {
-        match self.record(&format!("edge/{id}"))? {
-            Some(GraphPayloadRecord::Edge(edge)) => Ok(Some(edge)),
-            None => Ok(None),
-            _ => Err(invalid("edge key returned node payload")),
-        }
+        point_edge(self.record(&format!("edge/{id}"))?)
     }
     fn record(&self, key: &str) -> GraphStoreResult<Option<GraphPayloadRecord>> {
         graph_payload_at(

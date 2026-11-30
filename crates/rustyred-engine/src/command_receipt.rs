@@ -1,0 +1,249 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::chunk_store::ChunkStore;
+use crate::graph::error::{GraphStoreError, GraphStoreResult};
+use crate::hash::Hash;
+use crate::versioned_graph::{
+    build_prolly_tree_from_entries, build_prolly_tree_incremental,
+    graph_tree_entry_from_root_with_limit, GraphObjectKind, GraphProllyTree, GraphTreeEntry,
+    StoredProllyNode,
+};
+
+// Immutable receipt v1 encodes the domain/version, operation key, request
+// digest, logical commit ID, big-endian transaction and result length, and
+// exact result bytes.
+const DOMAIN: &[u8] = b"rustyred.operation\0\x01";
+const FIXED_BYTES: usize = DOMAIN.len() + 32 * 3 + 8 + 4;
+
+/// Aggregate decoded tree bytes read along one operation lookup path. This
+/// also caps each individual operation-index chunk decoded during compaction.
+pub(crate) const MAX_OPERATION_INDEX_READ_BYTES: usize = 1024 * 1024;
+
+/// Maximum size of the opaque command result retained by the native engine.
+pub const MAX_OPERATION_RESULT_BYTES: usize = 1024 * 1024;
+
+/// A locally accepted command result, retained independently of graph history.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredOperation {
+    pub request_digest: Hash,
+    pub result: Vec<u8>,
+    /// Original logical graph commit, even if its historical snapshot was reclaimed.
+    pub commit_id: Hash,
+    pub txn_id: u64,
+    /// A maintenance failure observed by the accepting call. Durable lookups
+    /// return the original receipt with this field set to `None`.
+    pub maintenance_failure: Option<GraphStoreError>,
+}
+
+/// Proposal and its receipt slot. The publication path fills the latter only
+/// after the journal acknowledges its catalog barrier.
+pub(crate) struct OperationPublication {
+    pub key: Hash,
+    pub request_digest: Hash,
+    pub result: Vec<u8>,
+    pub prior_index: Option<GraphProllyTree>,
+    pub prior_catalog: Option<Hash>,
+    pub accepted: Option<StoredOperation>,
+}
+
+impl OperationPublication {
+    pub fn stage(
+        &self,
+        store: &dyn ChunkStore,
+        commit_id: Hash,
+        txn_id: u64,
+    ) -> GraphStoreResult<Hash> {
+        if self.result.len() > MAX_OPERATION_RESULT_BYTES {
+            return Err(result_too_large());
+        }
+        let length = u32::try_from(self.result.len()).map_err(|_| result_too_large())?;
+        let mut bytes = Vec::with_capacity(FIXED_BYTES + self.result.len());
+        bytes.extend_from_slice(DOMAIN);
+        bytes.extend_from_slice(self.key.as_bytes());
+        bytes.extend_from_slice(self.request_digest.as_bytes());
+        bytes.extend_from_slice(commit_id.as_bytes());
+        bytes.extend_from_slice(&txn_id.to_be_bytes());
+        bytes.extend_from_slice(&length.to_be_bytes());
+        bytes.extend_from_slice(&self.result);
+        let address = Hash::of(&bytes);
+        store.write(&[(address, &bytes)])?;
+
+        // Reuse the Prolly leaf layout privately. The catalog name supplies
+        // the entry's type and the generic leaf tag is fixed to `Node`.
+        let entry = GraphTreeEntry {
+            key: self.key.to_string(),
+            kind: GraphObjectKind::Node,
+            object_hash: address,
+            tombstone: false,
+        };
+        let tree = match &self.prior_index {
+            Some(prior) => {
+                build_prolly_tree_incremental(
+                    store,
+                    prior,
+                    &BTreeMap::from([(entry.key.clone(), entry)]),
+                )?
+                .tree
+            }
+            None => build_prolly_tree_from_entries(store, vec![entry])?,
+        };
+        Ok(tree.root)
+    }
+
+    pub fn accept(&mut self, commit_id: Hash, txn_id: u64) -> &mut StoredOperation {
+        self.accepted.insert(StoredOperation {
+            request_digest: self.request_digest,
+            result: std::mem::take(&mut self.result),
+            commit_id,
+            txn_id,
+            maintenance_failure: None,
+        })
+    }
+}
+
+pub(crate) fn result_too_large() -> GraphStoreError {
+    GraphStoreError::new(
+        "redcore_operation_result_too_large",
+        format!("command result exceeds {MAX_OPERATION_RESULT_BYTES} bytes"),
+    )
+}
+
+fn validate_index_entry(entry: &GraphTreeEntry) -> GraphStoreResult<()> {
+    if entry.kind != GraphObjectKind::Node || entry.tombstone {
+        return Err(integrity_error("invalid operation index entry type"));
+    }
+    validate_index_key(&entry.key)
+}
+
+fn validate_index_key(key: &str) -> GraphStoreResult<()> {
+    Hash::parse_prefixed(key)
+        .map(|_| ())
+        .map_err(|err| integrity_error(err.message))
+}
+
+pub(crate) fn validate_index_node(node: &StoredProllyNode) -> GraphStoreResult<()> {
+    match node {
+        StoredProllyNode::Leaf(entries) => {
+            if entries.is_empty() {
+                return Err(integrity_error(
+                    "published operation index contains an empty leaf",
+                ));
+            }
+            for entry in entries {
+                validate_index_entry(entry)?;
+            }
+        }
+        StoredProllyNode::Parent(children) => {
+            for child in children {
+                validate_index_key(&child.first_key)?;
+                validate_index_key(&child.last_key)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_index_bytes(
+    store: &dyn ChunkStore,
+    address: Hash,
+) -> GraphStoreResult<Arc<[u8]>> {
+    store
+        .get_bounded(address, MAX_OPERATION_INDEX_READ_BYTES)?
+        .ok_or_else(|| integrity_error(format!("operation index chunk {address} is missing")))
+}
+
+pub(crate) fn load_operation_bytes(
+    store: &dyn ChunkStore,
+    address: Hash,
+) -> GraphStoreResult<Arc<[u8]>> {
+    store
+        .get_bounded(address, FIXED_BYTES + MAX_OPERATION_RESULT_BYTES)?
+        .ok_or_else(|| integrity_error(format!("operation receipt {address} is missing")))
+}
+
+pub(crate) fn lookup_operation(
+    store: &dyn ChunkStore,
+    root: Hash,
+    key: Hash,
+) -> GraphStoreResult<(GraphProllyTree, Option<StoredOperation>)> {
+    let (index, entry) = graph_tree_entry_from_root_with_limit(
+        store,
+        root,
+        &key.to_string(),
+        MAX_OPERATION_INDEX_READ_BYTES,
+        validate_index_node,
+    )?;
+    let Some(entry) = entry else {
+        return Ok((index, None));
+    };
+    let bytes = load_operation_bytes(store, entry.object_hash)?;
+    let stored = decode_operation(entry.object_hash, &bytes, key)?;
+    let receipt = StoredOperation {
+        request_digest: stored.request_digest,
+        result: stored.result.to_vec(),
+        commit_id: stored.commit_id,
+        txn_id: stored.txn_id,
+        maintenance_failure: None,
+    };
+    Ok((index, Some(receipt)))
+}
+
+pub(crate) fn validate_operation(address: Hash, bytes: &[u8], key: Hash) -> GraphStoreResult<()> {
+    decode_operation(address, bytes, key).map(|_| ())
+}
+
+struct DecodedOperation<'a> {
+    request_digest: Hash,
+    commit_id: Hash,
+    txn_id: u64,
+    result: &'a [u8],
+}
+
+fn decode_operation(
+    address: Hash,
+    bytes: &[u8],
+    expected_key: Hash,
+) -> GraphStoreResult<DecodedOperation<'_>> {
+    if bytes.len() > FIXED_BYTES + MAX_OPERATION_RESULT_BYTES || Hash::of(bytes) != address {
+        return Err(integrity_error(format!(
+            "invalid operation receipt at {address}"
+        )));
+    }
+    let Some(bytes) = bytes.strip_prefix(DOMAIN) else {
+        return Err(integrity_error("unrecognized operation receipt format"));
+    };
+    let (key, bytes) = split_field::<32>(bytes)?;
+    if Hash::from_bytes(*key) != expected_key {
+        return Err(integrity_error(
+            "operation receipt key differs from index key",
+        ));
+    }
+    let (request_digest, bytes) = split_field::<32>(bytes)?;
+    let (commit_id, bytes) = split_field::<32>(bytes)?;
+    let (txn, bytes) = split_field::<8>(bytes)?;
+    let (len, result) = split_field::<4>(bytes)?;
+    let txn_id = u64::from_be_bytes(*txn);
+    let declared = u32::from_be_bytes(*len) as usize;
+    if declared > MAX_OPERATION_RESULT_BYTES || declared != result.len() || txn_id == 0 {
+        return Err(integrity_error(
+            "invalid operation receipt transaction or result length",
+        ));
+    }
+    Ok(DecodedOperation {
+        request_digest: Hash::from_bytes(*request_digest),
+        commit_id: Hash::from_bytes(*commit_id),
+        txn_id,
+        result,
+    })
+}
+
+fn split_field<const N: usize>(bytes: &[u8]) -> GraphStoreResult<(&[u8; N], &[u8])> {
+    bytes
+        .split_first_chunk()
+        .ok_or_else(|| integrity_error("truncated operation receipt"))
+}
+
+fn integrity_error(message: impl Into<String>) -> GraphStoreError {
+    GraphStoreError::new("redcore_operation_integrity", message)
+}

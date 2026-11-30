@@ -51,7 +51,7 @@ const MAX_LEGACY_PACK_PARENT_DEPTH: usize = 256;
 ///
 /// `as_chunk_store` avoids relying on trait-object upcasting when calling
 /// helpers which intentionally accept the minimal [`ChunkStore`] contract.
-pub trait UnifiedChunkStore: ChunkStore + ChunkStoreCatalog {
+pub trait UnifiedChunkStore: ChunkStore + ChunkStoreCatalog + std::any::Any {
     fn as_chunk_store(&self) -> &dyn ChunkStore;
 }
 

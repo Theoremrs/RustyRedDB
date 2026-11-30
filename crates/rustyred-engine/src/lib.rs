@@ -18,6 +18,7 @@ pub mod chunk_store;
 pub mod cold_fragments;
 pub mod cold_index;
 pub mod colt;
+mod command_receipt;
 pub mod commands;
 pub mod context_view;
 pub mod corroboration;

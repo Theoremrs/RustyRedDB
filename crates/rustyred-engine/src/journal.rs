@@ -33,6 +33,9 @@ const MAX_DECODED_PAYLOAD: usize = 64 * 1024 * 1024;
 // Zstd's incompressible-frame overhead is small. This bound leaves room for it
 // while preventing a corrupt u32 length from causing an unbounded allocation.
 const MAX_ENCODED_PAYLOAD: usize = MAX_DECODED_PAYLOAD + 1024 * 1024;
+// A receipt lookup reads one catalog and follows the assigned operation index.
+// Its catalog budget avoids loading large unrelated named-root payloads.
+const MAX_OPERATION_CATALOG_BYTES: usize = 64 * 1024;
 
 static JOURNAL_PROCESS_LOCKS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
 static COMPACTION_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -66,6 +69,21 @@ impl std::fmt::Debug for JournalChunkStore {
     }
 }
 
+/// Holds a writable journal's chunks and writer claim for immutable readers.
+/// While a lease is live, appends continue and compaction is refused.
+pub struct JournalReadLease {
+    store: JournalChunkStore,
+}
+
+impl Drop for JournalReadLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.store.lock_state() {
+            // A successful acquisition registers exactly one lease.
+            state.retained_readers -= 1;
+        }
+    }
+}
+
 struct JournalInner {
     path: PathBuf,
     /// `None` on a read-only handle, which takes no exclusive claim so any
@@ -74,6 +92,7 @@ struct JournalInner {
     state: Arc<Mutex<JournalState>>,
     syncer: Arc<dyn SyncStrategy>,
     commits: CommitRuntime,
+    graph_writer: std::sync::atomic::AtomicBool,
     /// Present when this journal is somebody else's body and that somebody
     /// holds the write claim, which today means an `.RR` file.
     ///
@@ -86,6 +105,25 @@ struct JournalInner {
     /// group-commit worker has stopped and the file has closed would open the
     /// file to another process while this one is still finishing a flush.
     caller_claim: Option<CallerClaim>,
+}
+
+#[derive(Debug)]
+pub(crate) struct JournalGraphWriterClaim(JournalChunkStore);
+
+impl JournalGraphWriterClaim {
+    pub(crate) fn store(&self) -> &JournalChunkStore {
+        &self.0
+    }
+
+    pub(crate) fn matches(&self, journal: &JournalChunkStore) -> bool {
+        Arc::ptr_eq(&self.0.inner, &journal.inner)
+    }
+}
+
+impl Drop for JournalGraphWriterClaim {
+    fn drop(&mut self) {
+        self.0.inner.graph_writer.store(false, Ordering::Release);
+    }
 }
 
 enum CommitRuntime {
@@ -153,7 +191,10 @@ struct JournalState {
     pending_pins: HashMap<Hash, usize>,
     bound_pending_pins: HashMap<String, JournalBoundPendingPin>,
     claimed_pins: HashMap<Hash, usize>,
+    retained_readers: usize,
     poisoned: Option<String>,
+    #[cfg(feature = "test-fault-injection")]
+    chunk_requests: u64,
     #[cfg(any(test, feature = "test-fault-injection"))]
     injected_append_failure: Option<InjectedAppendFailure>,
     #[cfg(any(test, feature = "test-fault-injection"))]
@@ -354,7 +395,10 @@ impl JournalChunkStore {
             pending_pins: HashMap::new(),
             bound_pending_pins: HashMap::new(),
             claimed_pins: HashMap::new(),
+            retained_readers: 0,
             poisoned: None,
+            #[cfg(feature = "test-fault-injection")]
+            chunk_requests: 0,
             #[cfg(any(test, feature = "test-fault-injection"))]
             injected_append_failure: None,
             #[cfg(any(test, feature = "test-fault-injection"))]
@@ -383,6 +427,7 @@ impl JournalChunkStore {
                 state,
                 syncer,
                 commits,
+                graph_writer: std::sync::atomic::AtomicBool::new(false),
                 caller_claim,
             }),
         })
@@ -461,7 +506,10 @@ impl JournalChunkStore {
             pending_pins: HashMap::new(),
             bound_pending_pins: HashMap::new(),
             claimed_pins: HashMap::new(),
+            retained_readers: 0,
             poisoned: None,
+            #[cfg(feature = "test-fault-injection")]
+            chunk_requests: 0,
             #[cfg(any(test, feature = "test-fault-injection"))]
             injected_append_failure: None,
             #[cfg(any(test, feature = "test-fault-injection"))]
@@ -482,6 +530,7 @@ impl JournalChunkStore {
                 state: Arc::new(Mutex::new(state)),
                 syncer,
                 commits: CommitRuntime::Immediate,
+                graph_writer: std::sync::atomic::AtomicBool::new(false),
                 caller_claim: None,
             }),
         })
@@ -491,6 +540,22 @@ impl JournalChunkStore {
     /// creating directories, or invoking graph recovery/migrations.
     pub fn open_read_only(path: impl AsRef<Path>) -> GraphStoreResult<Self> {
         Self::open_read_only_at(path.as_ref(), 0)
+    }
+
+    /// A journal can have many chunk-store clones and one mutable graph mirror.
+    pub(crate) fn claim_graph_writer(&self) -> GraphStoreResult<Option<JournalGraphWriterClaim>> {
+        let state = self.lock_state()?;
+        ensure_usable(&state)?;
+        if state.read_only {
+            return Ok(None);
+        }
+        if self.inner.graph_writer.swap(true, Ordering::AcqRel) {
+            return Err(GraphStoreError::new(
+                "redcore_graph_writer_held",
+                "this journal already has a mounted graph writer",
+            ));
+        }
+        Ok(Some(JournalGraphWriterClaim(self.clone())))
     }
 
     /// All distinct addressable physical chunks, including unreferenced chunks.
@@ -531,6 +596,41 @@ impl JournalChunkStore {
         &self.inner.path
     }
 
+    /// Prevent compaction while a reader uses previously published chunks.
+    /// Registration and compaction use the same journal state lock. This
+    /// takes no disk writes and is available only on usable, writable journals.
+    pub fn retain_reads(&self) -> GraphStoreResult<JournalReadLease> {
+        let mut state = self.lock_state()?;
+        ensure_usable(&state)?;
+        ensure_writable(&state)?;
+        verify_open_file_identity(&state.file, &self.inner.path, "journal")?;
+        state.retained_readers = state.retained_readers.checked_add(1).ok_or_else(|| {
+            GraphStoreError::new(
+                "chunk_store_retained_readers_overflow",
+                "too many active journal read leases",
+            )
+        })?;
+        Ok(JournalReadLease {
+            store: self.clone(),
+        })
+    }
+
+    /// Check for retained readers before starting a reachability walk.
+    /// Compaction rechecks this condition under the journal state lock.
+    pub fn check_compaction_readers(&self) -> GraphStoreResult<()> {
+        let state = self.lock_state()?;
+        ensure_usable(&state)?;
+        ensure_writable(&state)?;
+        ensure_no_read_leases(&state)
+    }
+
+    /// Number of chunk requests for bounded-read integration tests.
+    #[cfg(feature = "test-fault-injection")]
+    #[doc(hidden)]
+    pub fn chunk_requests_for_test(&self) -> GraphStoreResult<u64> {
+        Ok(self.lock_state()?.chunk_requests)
+    }
+
     /// Return the effective root-commit policy owned by this journal.
     pub fn commit_policy(&self) -> JournalCommitPolicy {
         match &self.inner.commits {
@@ -557,6 +657,29 @@ impl JournalChunkStore {
             validate_catalog_in_state(&mut state, committed.root)?;
         }
         Ok(state.committed.clone())
+    }
+
+    /// Read the authoritative catalog while the journal lock excludes a
+    /// publication or compaction. A detached writer cannot give a definitive
+    /// answer about the configured native database.
+    pub(crate) fn native_operation_catalog(&self) -> GraphStoreResult<Option<(Hash, RootCatalog)>> {
+        let mut state = self.lock_state()?;
+        ensure_usable(&state)?;
+        ensure_writable(&state)?;
+        verify_open_file_identity(&state.file, &self.inner.path, "journal")?;
+        let Some(root) = state.committed.as_ref().map(|committed| committed.root) else {
+            return Ok(None);
+        };
+        let catalog = load_catalog_in_state(&mut state, root, Some(MAX_OPERATION_CATALOG_BYTES))?;
+        for (name, address) in catalog.roots() {
+            if !state.index.contains_key(address) {
+                return Err(GraphStoreError::new(
+                    "chunk_store_named_root_missing",
+                    format!("root catalog entry {name:?} points to missing chunk {address}"),
+                ));
+            }
+        }
+        Ok(Some((root, catalog)))
     }
 
     /// Verify that the resident journal is usable and still attached to its
@@ -855,17 +978,20 @@ impl ChunkStore for JournalChunkStore {
     fn get_bounded(&self, addr: Hash, max_bytes: usize) -> GraphStoreResult<Option<Arc<[u8]>>> {
         let mut state = self.lock_state()?;
         ensure_usable(&state)?;
-        let Some(location) = state.index.get(&addr).copied() else {
-            return Ok(None);
-        };
-        let bytes = load_chunk_at_bounded(&mut state.file, location.offset, Some(max_bytes))?;
-        ensure_address(addr, &bytes)?;
-        Ok(Some(bytes))
+        #[cfg(feature = "test-fault-injection")]
+        {
+            state.chunk_requests = state.chunk_requests.saturating_add(1);
+        }
+        load_verified_chunk_with_limit(&mut state, addr, Some(max_bytes))
     }
 
     fn get(&self, addr: Hash) -> GraphStoreResult<Option<Arc<[u8]>>> {
         let mut state = self.lock_state()?;
         ensure_usable(&state)?;
+        #[cfg(feature = "test-fault-injection")]
+        {
+            state.chunk_requests = state.chunk_requests.saturating_add(1);
+        }
         load_verified_chunk(&mut state, addr)
     }
 
@@ -1120,6 +1246,7 @@ impl ChunkStoreCompaction for JournalChunkStore {
                 current_catalog_root,
             ));
         }
+        ensure_no_read_leases(&state)?;
 
         for address in &requested {
             if load_verified_chunk(&mut state, *address)?.is_none() {
@@ -1946,10 +2073,18 @@ fn load_verified_chunk(
     state: &mut JournalState,
     address: Hash,
 ) -> GraphStoreResult<Option<Arc<[u8]>>> {
+    load_verified_chunk_with_limit(state, address, None)
+}
+
+fn load_verified_chunk_with_limit(
+    state: &mut JournalState,
+    address: Hash,
+    byte_limit: Option<usize>,
+) -> GraphStoreResult<Option<Arc<[u8]>>> {
     let Some(location) = state.index.get(&address).copied() else {
         return Ok(None);
     };
-    let bytes = load_chunk_at(&mut state.file, location.offset)?;
+    let bytes = load_chunk_at_bounded(&mut state.file, location.offset, byte_limit)?;
     ensure_address(address, &bytes)?;
     Ok(Some(bytes))
 }
@@ -2018,20 +2153,7 @@ fn validate_catalog_in_state(
     state: &mut JournalState,
     catalog_address: Hash,
 ) -> GraphStoreResult<RootCatalog> {
-    let bytes = load_verified_chunk(state, catalog_address)?.ok_or_else(|| {
-        GraphStoreError::new(
-            "chunk_store_catalog_missing",
-            format!("root catalog {catalog_address} is missing"),
-        )
-    })?;
-    let catalog = RootCatalog::from_bytes(&bytes)?;
-    if catalog.address()? != catalog_address {
-        return Err(GraphStoreError::new(
-            "chunk_store_catalog_address_mismatch",
-            format!("root catalog does not match address {catalog_address}"),
-        ));
-    }
-    catalog.graph_root()?;
+    let catalog = load_catalog_in_state(state, catalog_address, None)?;
     for (name, address) in catalog.roots() {
         if load_verified_chunk(state, *address)?.is_none() {
             return Err(GraphStoreError::new(
@@ -2040,6 +2162,29 @@ fn validate_catalog_in_state(
             ));
         }
     }
+    Ok(catalog)
+}
+
+fn load_catalog_in_state(
+    state: &mut JournalState,
+    catalog_address: Hash,
+    byte_limit: Option<usize>,
+) -> GraphStoreResult<RootCatalog> {
+    let bytes =
+        load_verified_chunk_with_limit(state, catalog_address, byte_limit)?.ok_or_else(|| {
+            GraphStoreError::new(
+                "chunk_store_catalog_missing",
+                format!("root catalog {catalog_address} is missing"),
+            )
+        })?;
+    let catalog = RootCatalog::from_bytes(&bytes)?;
+    if catalog.address()? != catalog_address {
+        return Err(GraphStoreError::new(
+            "chunk_store_catalog_address_mismatch",
+            format!("root catalog does not match address {catalog_address}"),
+        ));
+    }
+    catalog.graph_root()?;
     Ok(catalog)
 }
 
@@ -2435,6 +2580,16 @@ fn ensure_address(address: Hash, bytes: &[u8]) -> GraphStoreResult<()> {
 ///
 /// Separate from [`ensure_usable`] because that one guards reads as well, and a
 /// read-only handle must still serve every read.
+fn ensure_no_read_leases(state: &JournalState) -> GraphStoreResult<()> {
+    if state.retained_readers != 0 {
+        return Err(GraphStoreError::new(
+            "chunk_store_compaction_retained_readers",
+            "compaction is unavailable while retained journal readers are active",
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_writable(state: &JournalState) -> GraphStoreResult<()> {
     if state.read_only {
         return Err(GraphStoreError::new(
