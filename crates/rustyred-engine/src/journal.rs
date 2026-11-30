@@ -622,19 +622,29 @@ impl JournalChunkStore {
     /// Registration and compaction use the same journal state lock. This
     /// takes no disk writes and is available only on usable, writable journals.
     pub fn retain_reads(&self) -> GraphStoreResult<JournalReadLease> {
+        self.retain_reads_at_root().map(|(_, lease)| lease)
+    }
+
+    /// Capture the committed catalog and register its read protection together.
+    pub(crate) fn retain_reads_at_root(
+        &self,
+    ) -> GraphStoreResult<(Option<Hash>, JournalReadLease)> {
         let mut state = self.lock_state()?;
         ensure_usable(&state)?;
         ensure_writable(&state)?;
-        verify_open_file_identity(&state.file, &self.inner.path, "journal")?;
+        self.verify_journal_identity(&state.file)?;
         state.retained_readers = state.retained_readers.checked_add(1).ok_or_else(|| {
             GraphStoreError::new(
                 "chunk_store_retained_readers_overflow",
                 "too many active journal read leases",
             )
         })?;
-        Ok(JournalReadLease {
-            store: self.clone(),
-        })
+        Ok((
+            state.committed.as_ref().map(|committed| committed.root),
+            JournalReadLease {
+                store: self.clone(),
+            },
+        ))
     }
 
     /// Check for retained readers before starting a reachability walk.

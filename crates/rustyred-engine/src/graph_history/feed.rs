@@ -2,7 +2,7 @@
 
 use super::{
     decode_legacy_roots, invalid, point_edge, point_node, transaction_key, GraphHistoryCoverage,
-    GraphHistoryEntry, GraphHistoryRoot, GraphRevisionRoots,
+    GraphHistoryEntry, GraphHistoryRoot, GraphRevisionRoots, StoredHistoryRoot,
 };
 use crate::chunk_store::ChunkStore;
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
@@ -151,6 +151,95 @@ pub(crate) fn read_page(
     Ok(Some(page))
 }
 
+pub(crate) fn retained_graph_unavailable() -> GraphStoreError {
+    GraphStoreError::new(
+        "retained_graph_unavailable",
+        "the requested graph position is outside the available retained history",
+    )
+}
+
+/// Exact point selection shares the feed's authenticated index/entry reader,
+/// with strict position equality and a check against both history indexes.
+pub(crate) fn read_retained_node(
+    reader: &mut FeedReader<'_>,
+    history: Option<Hash>,
+    mounted_head: GraphFeedPosition,
+    expected: Option<GraphFeedPosition>,
+    id: &str,
+) -> GraphStoreResult<(GraphFeedPosition, Option<NodeRecord>)> {
+    let Some(history) = history else {
+        if mounted_head == GraphFeedPosition::GENESIS
+            && expected.is_none_or(|basis| basis == mounted_head)
+        {
+            return Ok((mounted_head, None));
+        }
+        return Err(retained_graph_unavailable());
+    };
+    let root = StoredHistoryRoot::from_bytes(history, &fetch(reader, history)?)?.graph;
+    if Some(root.head_commit) != mounted_head.commit
+        || root.head_transaction > mounted_head.transaction
+    {
+        return Err(invalid("graph history head disagrees with accepted graph"));
+    }
+    let indexed_head = GraphFeedPosition {
+        transaction: root.head_transaction,
+        ..mounted_head
+    };
+    let selected = expected.unwrap_or(indexed_head);
+    let (Some(commit), Some(_), Some(_)) = (
+        selected.commit,
+        selected.logical_root,
+        selected.payload_root,
+    ) else {
+        return Err(retained_graph_unavailable());
+    };
+    let first = match &root.coverage {
+        GraphHistoryCoverage::Since {
+            first_transaction, ..
+        } => *first_transaction,
+        _ => 1,
+    };
+    if selected.transaction == 0
+        || selected.transaction < first
+        || selected.transaction > root.head_transaction
+    {
+        return Err(retained_graph_unavailable());
+    }
+    let Some((address, entry)) = lookup_commit_entry(reader, &root, commit)? else {
+        if selected == indexed_head {
+            return Err(invalid("indexed head is missing from the commit index"));
+        }
+        return Err(retained_graph_unavailable());
+    };
+    if position(&entry.roots) != selected {
+        if selected == indexed_head {
+            return Err(invalid(
+                "indexed head position disagrees with accepted graph",
+            ));
+        }
+        return Err(retained_graph_unavailable());
+    }
+    let transaction = graph_tree_entry_with_reader(
+        reader,
+        &root.by_transaction,
+        &transaction_key(selected.transaction),
+    )?
+    .ok_or_else(|| invalid("retained commit is missing from the transaction index"))?;
+    validate_index_entry(&transaction)?;
+    if transaction.object_hash != address {
+        return Err(invalid("retained commit and transaction indexes disagree"));
+    }
+    let node = point_node(graph_payload_at_with_reader(
+        reader,
+        &entry.roots.logical_tree,
+        &entry.roots.payload_tree,
+        entry.roots.graph_version,
+        &format!("node/{id}"),
+        true,
+    )?)?;
+    Ok((selected, node.filter(|record| !record.tombstone)))
+}
+
 fn locate_cursor(
     reader: &mut FeedReader<'_>,
     root: &GraphHistoryRoot,
@@ -162,17 +251,8 @@ fn locate_cursor(
             && root.legacy_boundary.is_none())
         .then_some(None));
     };
-    let key = commit.to_string();
-    let roots = match graph_tree_entry_with_reader(reader, &root.by_commit, &key)? {
-        Some(index) => {
-            let entry = read_entry(reader, &index)?;
-            if entry.roots.logical_commit != commit
-                || entry.roots.transaction > root.head_transaction
-            {
-                return Err(invalid("feed commit index points at a different header"));
-            }
-            (entry.roots.transaction <= after.transaction).then_some(entry.roots)
-        }
+    let roots = match lookup_commit_entry(reader, root, commit)? {
+        Some((_, entry)) => (entry.roots.transaction <= after.transaction).then_some(entry.roots),
         // Metadata-only transactions can preserve a logical commit before the
         // first history entry. This legacy descriptor identifies the same
         // graph, and the first retained successor checks the cursor's cut.
@@ -188,6 +268,22 @@ fn locate_cursor(
                 && Some(roots.payload_tree.root) == after.payload_root
         })
         .map(Some))
+}
+
+fn lookup_commit_entry(
+    reader: &mut FeedReader<'_>,
+    root: &GraphHistoryRoot,
+    commit: Hash,
+) -> GraphStoreResult<Option<(Hash, GraphHistoryEntry)>> {
+    let Some(index) = graph_tree_entry_with_reader(reader, &root.by_commit, &commit.to_string())?
+    else {
+        return Ok(None);
+    };
+    let entry = read_entry(reader, &index)?;
+    if entry.roots.logical_commit != commit || entry.roots.transaction > root.head_transaction {
+        return Err(invalid("feed commit index points at a different header"));
+    }
+    Ok(Some((index.object_hash, entry)))
 }
 
 fn next_transaction(
@@ -225,10 +321,15 @@ fn read_entry(
     reader: &mut FeedReader<'_>,
     index: &GraphTreeEntry,
 ) -> GraphStoreResult<GraphHistoryEntry> {
+    validate_index_entry(index)?;
+    GraphHistoryEntry::from_bytes(index.object_hash, &fetch(reader, index.object_hash)?)
+}
+
+fn validate_index_entry(index: &GraphTreeEntry) -> GraphStoreResult<()> {
     if index.tombstone || index.kind != GraphObjectKind::Node {
         return Err(invalid("invalid retained feed index tag"));
     }
-    GraphHistoryEntry::from_bytes(index.object_hash, &fetch(reader, index.object_hash)?)
+    Ok(())
 }
 
 fn fetch(reader: &mut FeedReader<'_>, address: Hash) -> GraphStoreResult<Arc<[u8]>> {
@@ -299,6 +400,7 @@ fn read_graph_record(
         &roots.payload_tree,
         roots.graph_version,
         key,
+        false,
     )
 }
 
