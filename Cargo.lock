@@ -3707,6 +3707,7 @@ version = "0.1.0-beta.2"
 dependencies = [
  "js-sys",
  "rustyred",
+ "rustyred-log",
  "serde",
  "serde_json",
  "wasm-bindgen",

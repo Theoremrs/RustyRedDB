@@ -33,7 +33,7 @@ The names and shapes are those of `@rustyreddb/node`, made asynchronous.
 - **One page holds the file.** The browser gives one exclusive handle to a database's file, so a second plain `open` of the same name, in this tab or another, rejects with `chunk_store_browser_storage` until the first is closed. Open with `shared: true` to use one database from several pages; see below.
 - **No full-text search.** `designateFulltext` and `fulltextSearch` are the Node binding's. The engine's index is built with Tantivy, whose default features do not build for `wasm32-unknown-unknown`.
 - **No `compact()`, so the file only grows.** The engine's browser store refuses reclamation: OPFS has no atomic rename to replace the file with. Measured in Chromium over 200 small nodes, each one-node commit added about 7 KB with `controlEvents` and `keepHistory` off, and about 100 KB with both on. Open with both off for data that is rewritten often.
-- **Not a `.rr` file.** The OPFS store is the engine's browser projection. A database made here cannot be opened by the native library, or the reverse.
+- **Projection storage.** `open()` uses the browser's `redcore.chunks` format. Canonical `.RR` files have a separate read-only snapshot binding below.
 
 It needs a browser with OPFS synchronous access handles in workers.
 
@@ -50,6 +50,52 @@ A call the last holder committed but did not get to answer is made again by the 
 ## Bundlers
 
 The client starts its worker with `new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })`, which Vite and webpack 5 follow. To make the worker yourself, pass it, or a function that makes it: `open('notes', { worker: () => new Worker(...) })`, running `@rustyreddb/browser/worker`. A shared database makes its worker only when this page comes to hold the file, so give it the function. To serve the wasm module from somewhere else, pass `wasm`.
+
+## Read an existing canonical snapshot
+
+In a dedicated worker, import the optional canonical reader and initialize its
+Wasm module.
+
+```js
+import init, { CanonicalSnapshot } from '@rustyreddb/browser/canonical'
+
+await init()
+const snapshot = await CanonicalSnapshot.openExisting('snapshots', 'notes.RR', JSON.stringify({
+  sourceBytes: 1 << 20,
+  frames: 256,
+  mountDecodeBytes: 4 << 20,
+  stateBytes: 64 << 10,
+  pointBytes: 64 << 10,
+}))
+try {
+  console.log(JSON.parse(snapshot.getNode('note:a')))
+} finally {
+  snapshot.free()
+}
+```
+
+Supply the explicit OPFS directory and filename of the complete, quiescent
+canonical `.RR` or immutable export. The reader acquires and retains the
+existing file's exclusive sync access handle. An absent path remains absent.
+Keep the generation selected for the reader's lifetime.
+
+The limit keys are `sourceBytes`, `frames`, `mountDecodeBytes`, `stateBytes`
+and `pointBytes`. `basis()` returns the database and physical, catalog, logical
+and payload roots as JSON text. It also reports the `mountDecodedBytes`
+charged during open. `getNode(id)` returns one node or JSON `null`.
+
+The mount checks source size and frame count and charges each frame's declared
+decoded bytes before payload allocation or decompression. Re-reading a frame to
+validate a duplicate, catalog, or graph descriptor consumes the same mount
+budget. Subsequent point reads use the captured index and their separate
+cumulative point limit.
+
+The browser oracle can include this profile by installing TypeScript 5.9.3
+alongside Playwright and setting `RUSTYRED_CANONICAL_FIXTURE` to the disposable
+file produced by `cargo run --locked -p rustyred-wasm
+--example canonical_snapshot_fixture -- /path/to/fixture.RR` before running
+`npm run oracle`. The oracle packs and installs the npm package into a
+temporary consumer and resolves the canonical entry there.
 
 ## Building
 

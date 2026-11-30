@@ -24,6 +24,9 @@ use crate::file_lock::FileExt;
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::hash::Hash;
 
+mod portable;
+pub(crate) use portable::PortableJournal;
+
 const JOURNAL_MAGIC: [u8; 4] = *b"RRCJ";
 const JOURNAL_VERSION: u8 = 1;
 const RECORD_HEADER_LEN: usize = 4 + 1 + 1 + 32 + 4 + 1;
@@ -34,7 +37,6 @@ pub(crate) const MAX_DECODED_PAYLOAD: usize = 64 * 1024 * 1024;
 // Zstd's incompressible-frame overhead is small. This bound leaves room for it
 // while preventing a corrupt u32 length from causing an unbounded allocation.
 pub(crate) const MAX_ENCODED_PAYLOAD: usize = MAX_DECODED_PAYLOAD + 1024 * 1024;
-#[cfg(unix)]
 const MAX_QUIESCENT_SNAPSHOT_CHUNKS: usize = 65_536;
 // A receipt lookup reads one catalog and follows the assigned operation index.
 // Its catalog budget avoids loading large unrelated named-root payloads.
@@ -1817,10 +1819,23 @@ fn scan_journal(
         .map_err(|error| journal_io("stat journal", error))?
         .len();
     let mut offset = body_offset;
-    let mut index: HashMap<Hash, RecordLocation> = HashMap::new();
-    let mut chunk_lengths = HashMap::new();
-    let mut committed: Option<CommittedRoot> = None;
-    let mut committed_end = body_offset;
+    if let ScanMode::QuiescentSnapshot {
+        max_distinct_chunks,
+    } = mode
+    {
+        let scan = scan_complete_snapshot(
+            file,
+            file_len,
+            body_offset,
+            max_distinct_chunks,
+            usize::MAX,
+            None,
+        )?;
+        file.seek(SeekFrom::End(0))
+            .map_err(|error| journal_io("seek journal end", error))?;
+        return Ok(scan.into_parts());
+    }
+    let mut scan = JournalScan::new(body_offset);
     while offset < file_len {
         file.seek(SeekFrom::Start(offset))
             .map_err(|error| journal_io("seek journal scan", error))?;
@@ -1829,76 +1844,10 @@ fn scan_journal(
             read_frame(&mut reader)
         };
         match frame_result {
-            Ok(frame) => {
-                let next = offset
-                    .checked_add(frame.frame_len)
-                    .ok_or_else(size_overflow)?;
-                match frame.kind {
-                    RecordKind::Chunk => {
-                        ensure_address(frame.address, &frame.payload)?;
-                        if let Some(existing) = index.get(&frame.address).copied() {
-                            let existing_bytes = load_chunk_at(file, existing.offset)?;
-                            if existing_bytes.as_ref() != frame.payload.as_slice() {
-                                return Err(corrupt(format!(
-                                    "duplicate chunk address {} has different payload bytes",
-                                    frame.address
-                                )));
-                            }
-                        } else {
-                            match mode {
-                                ScanMode::QuiescentSnapshot {
-                                    max_distinct_chunks,
-                                } if index.len() >= max_distinct_chunks => {
-                                    return Err(GraphStoreError::new(
-                                        "chunk_store_snapshot_index_limit",
-                                        format!("snapshot journal exceeds {max_distinct_chunks} distinct chunks"),
-                                    ));
-                                }
-                                _ => {}
-                            }
-                            index.insert(frame.address, RecordLocation { offset });
-                            chunk_lengths.insert(
-                                frame.address,
-                                u64::try_from(frame.payload.len()).map_err(|_| size_overflow())?,
-                            );
-                        }
-                    }
-                    RecordKind::Root => {
-                        let root = CommittedRoot::from_bytes(&frame.payload)?;
-                        root.verify_commit(frame.address)?;
-                        validate_catalog_against_index(file, &index, root.root)?;
-                        if let Some(previous) = &committed {
-                            if root.meta.parents != vec![previous.commit] {
-                                return Err(corrupt(format!(
-                                    "root commit {} does not name immediately previous root {} as its sole parent",
-                                    root.commit, previous.commit
-                                )));
-                            }
-                        } else if root.meta.parents.len() > 1 {
-                            return Err(corrupt(format!(
-                                "first journal root {} names {} parents; an uncompacted root or compacted checkpoint may name at most one",
-                                root.commit,
-                                root.meta.parents.len()
-                            )));
-                        }
-                        // Compaction retains the latest self-verifying root
-                        // record and may elide its immediately preceding root
-                        // frame. In that case the first retained record keeps
-                        // one externalized parent as its checkpoint lineage.
-                        // Every root that follows is still required above to
-                        // name the immediately previous in-file commit.
-                        committed = Some(root);
-                        committed_end = next;
-                    }
-                }
-                offset = next;
-            }
+            Ok(frame) => offset = scan.accept(file, offset, frame, None, None, None)?,
             Err(FrameReadError::Partial) => {
                 if mode.requires_complete_frames() {
-                    return Err(GraphStoreError::new(
-                        "chunk_store_inventory_torn_tail",
-                        format!("physical frame at offset {offset} is incomplete"),
-                    ));
+                    return Err(strict_frame_error(offset, FrameReadError::Partial));
                 }
                 if mode == ScanMode::Repair {
                     file.set_len(offset)
@@ -1912,9 +1861,9 @@ fn scan_journal(
             }
             Err(FrameReadError::BadCrc { frame_len }) => {
                 if mode.requires_complete_frames() {
-                    return Err(GraphStoreError::new(
-                        "chunk_store_inventory_bad_crc_tail",
-                        format!("physical frame at offset {offset} has a bad CRC"),
+                    return Err(strict_frame_error(
+                        offset,
+                        FrameReadError::BadCrc { frame_len },
                     ));
                 }
                 let frame_end = offset.checked_add(frame_len).ok_or_else(size_overflow)?;
@@ -1923,50 +1872,47 @@ fn scan_journal(
                         "bad-CRC journal record at offset {offset} extends past the file tail"
                     )));
                 }
-                let tail = probe_tail_chain(file, frame_end, file_len, committed.as_ref())?;
+                let tail = probe_tail_chain(file, frame_end, file_len, scan.committed.as_ref())?;
                 if tail != TailChainProbe::UncommittedOnly {
                     return Err(corrupt(format!(
                         "journal record at offset {offset} has a bad CRC before a non-recoverable suffix"
                     )));
                 }
                 if mode == ScanMode::Repair {
-                    file.set_len(committed_end)
+                    file.set_len(scan.committed_end)
                         .map_err(|error| journal_io("truncate bad-CRC journal tail", error))?;
                     syncer.sync_all(file).map_err(|error| {
                         journal_io("sync recovered bad-CRC journal tail", error)
                     })?;
                     sync_parent_directory(path, syncer, "bad-CRC journal tail recovery")?;
                 }
-                retain_index_before(&mut index, &mut chunk_lengths, committed_end);
+                retain_index_before(&mut scan.index, &mut scan.chunk_lengths, scan.committed_end);
                 break;
             }
             Err(FrameReadError::ZeroedHeader) => {
                 if mode.requires_complete_frames() {
-                    return Err(GraphStoreError::new(
-                        "chunk_store_inventory_zero_hole_tail",
-                        format!("physical frame at offset {offset} has a zeroed header"),
-                    ));
+                    return Err(strict_frame_error(offset, FrameReadError::ZeroedHeader));
                 }
                 let Some(suffix_start) = zero_hole_suffix_start(file, offset, file_len)? else {
                     return Err(corrupt(format!(
                         "zeroed journal record at offset {offset} is not followed by a canonical frame boundary"
                     )));
                 };
-                let tail = probe_tail_chain(file, suffix_start, file_len, committed.as_ref())?;
+                let tail = probe_tail_chain(file, suffix_start, file_len, scan.committed.as_ref())?;
                 if tail != TailChainProbe::UncommittedOnly {
                     return Err(corrupt(format!(
                         "zeroed journal record at offset {offset} precedes a non-recoverable suffix"
                     )));
                 }
                 if mode == ScanMode::Repair {
-                    file.set_len(committed_end)
+                    file.set_len(scan.committed_end)
                         .map_err(|error| journal_io("truncate zero-hole journal tail", error))?;
                     syncer.sync_all(file).map_err(|error| {
                         journal_io("sync recovered zero-hole journal tail", error)
                     })?;
                     sync_parent_directory(path, syncer, "zero-hole journal tail recovery")?;
                 }
-                retain_index_before(&mut index, &mut chunk_lengths, committed_end);
+                retain_index_before(&mut scan.index, &mut scan.chunk_lengths, scan.committed_end);
                 break;
             }
             Err(FrameReadError::Semantic(error) | FrameReadError::Io(error)) => return Err(error),
@@ -1974,7 +1920,171 @@ fn scan_journal(
     }
     file.seek(SeekFrom::End(0))
         .map_err(|error| journal_io("seek journal end", error))?;
-    Ok((index, chunk_lengths, committed))
+    Ok(scan.into_parts())
+}
+
+struct MountDecodeBudget {
+    limit: usize,
+    decoded: usize,
+}
+
+impl MountDecodeBudget {
+    fn charge(&mut self, decoded: usize) -> GraphStoreResult<()> {
+        let remaining = self.limit - self.decoded;
+        if decoded > remaining {
+            return Err(GraphStoreError::new(
+                "rr_snapshot_mount_decode_limit",
+                format!(
+                    "mount frame requires {decoded} decoded bytes, remaining budget is {remaining}"
+                ),
+            ));
+        }
+        self.decoded += decoded;
+        Ok(())
+    }
+}
+
+struct JournalScan {
+    index: HashMap<Hash, RecordLocation>,
+    chunk_lengths: HashMap<Hash, u64>,
+    committed: Option<CommittedRoot>,
+    committed_end: u64,
+}
+
+impl JournalScan {
+    fn new(body_offset: u64) -> Self {
+        Self {
+            index: HashMap::new(),
+            chunk_lengths: HashMap::new(),
+            committed: None,
+            committed_end: body_offset,
+        }
+    }
+
+    fn into_parts(
+        self,
+    ) -> (
+        HashMap<Hash, RecordLocation>,
+        HashMap<Hash, u64>,
+        Option<CommittedRoot>,
+    ) {
+        (self.index, self.chunk_lengths, self.committed)
+    }
+
+    fn accept(
+        &mut self,
+        file: &mut (impl Read + Seek),
+        offset: u64,
+        frame: DecodedFrame,
+        max_distinct_chunks: Option<usize>,
+        file_end: Option<u64>,
+        decode: Option<&mut MountDecodeBudget>,
+    ) -> GraphStoreResult<u64> {
+        let next = offset
+            .checked_add(frame.frame_len)
+            .ok_or_else(size_overflow)?;
+        match frame.kind {
+            RecordKind::Chunk => {
+                ensure_address(frame.address, &frame.payload)?;
+                if let Some(existing) = self.index.get(&frame.address).copied() {
+                    let existing_bytes =
+                        load_chunk_at_with_bounds(file, existing.offset, None, file_end, decode)?;
+                    if existing_bytes.as_ref() != frame.payload.as_slice() {
+                        return Err(corrupt(format!(
+                            "duplicate chunk address {} has different payload bytes",
+                            frame.address
+                        )));
+                    }
+                } else {
+                    if let Some(max_distinct_chunks) = max_distinct_chunks {
+                        if self.index.len() >= max_distinct_chunks {
+                            return Err(GraphStoreError::new(
+                                "chunk_store_snapshot_index_limit",
+                                format!("snapshot journal exceeds {max_distinct_chunks} distinct chunks"),
+                            ));
+                        }
+                    }
+                    self.index.insert(frame.address, RecordLocation { offset });
+                    self.chunk_lengths.insert(
+                        frame.address,
+                        u64::try_from(frame.payload.len()).map_err(|_| size_overflow())?,
+                    );
+                }
+            }
+            RecordKind::Root => {
+                let root = CommittedRoot::from_bytes(&frame.payload)?;
+                root.verify_commit(frame.address)?;
+                validate_catalog_against_index(file, &self.index, root.root, file_end, decode)?;
+                if let Some(previous) = &self.committed {
+                    if root.meta.parents != vec![previous.commit] {
+                        return Err(corrupt(format!(
+                            "root commit {} does not name immediately previous root {} as its sole parent",
+                            root.commit, previous.commit
+                        )));
+                    }
+                } else if root.meta.parents.len() > 1 {
+                    return Err(corrupt(format!(
+                        "first journal root {} names {} parents; an uncompacted root or compacted checkpoint may name at most one",
+                        root.commit, root.meta.parents.len()
+                    )));
+                }
+                // The first retained record may name a compacted-away parent.
+                // Later records must name their immediately previous in-file commit.
+                self.committed = Some(root);
+                self.committed_end = next;
+            }
+        }
+        Ok(next)
+    }
+}
+
+fn scan_complete_snapshot(
+    file: &mut (impl Read + Seek),
+    file_len: u64,
+    body_offset: u64,
+    max_distinct_chunks: usize,
+    max_frames: usize,
+    mut decode: Option<&mut MountDecodeBudget>,
+) -> GraphStoreResult<JournalScan> {
+    let mut scan = JournalScan::new(body_offset);
+    let mut offset = body_offset;
+    let mut frames = 0;
+    while offset < file_len {
+        if frames == max_frames {
+            return Err(GraphStoreError::new(
+                "chunk_store_snapshot_frame_limit",
+                format!("snapshot journal exceeds {max_frames} frames"),
+            ));
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| journal_io("seek journal scan", error))?;
+        let frame =
+            read_frame_in_extent(file, None, Some(file_len - offset), decode.as_deref_mut())
+                .map_err(|error| strict_frame_error(offset, error))?;
+        offset = scan.accept(
+            file,
+            offset,
+            frame,
+            Some(max_distinct_chunks),
+            Some(file_len),
+            decode.as_deref_mut(),
+        )?;
+        frames += 1;
+    }
+    Ok(scan)
+}
+
+fn strict_frame_error(offset: u64, error: FrameReadError) -> GraphStoreError {
+    let (code, detail) = match error {
+        FrameReadError::Partial => ("chunk_store_inventory_torn_tail", "is incomplete"),
+        FrameReadError::BadCrc { .. } => ("chunk_store_inventory_bad_crc_tail", "has a bad CRC"),
+        FrameReadError::ZeroedHeader => (
+            "chunk_store_inventory_zero_hole_tail",
+            "has a zeroed header",
+        ),
+        FrameReadError::Semantic(error) | FrameReadError::Io(error) => return error,
+    };
+    GraphStoreError::new(code, format!("physical frame at offset {offset} {detail}"))
 }
 
 fn retain_index_before(
@@ -2161,23 +2271,35 @@ fn contains_address_with_staged(
     staged.contains_key(&address) || state.index.contains_key(&address)
 }
 
-fn load_chunk_at(file: &mut File, offset: u64) -> GraphStoreResult<Arc<[u8]>> {
-    load_chunk_at_bounded(file, offset, None)
-}
 fn load_chunk_at_bounded(
     file: &mut File,
     offset: u64,
     max_bytes: Option<usize>,
 ) -> GraphStoreResult<Arc<[u8]>> {
+    load_chunk_at_with_bounds(file, offset, max_bytes, None, None)
+}
+
+fn load_chunk_at_with_bounds(
+    file: &mut (impl Read + Seek),
+    offset: u64,
+    max_bytes: Option<usize>,
+    file_end: Option<u64>,
+    decode: Option<&mut MountDecodeBudget>,
+) -> GraphStoreResult<Arc<[u8]>> {
+    let available = file_end.map(|end| end.saturating_sub(offset));
     file.seek(SeekFrom::Start(offset))
         .map_err(|error| journal_io("seek chunk", error))?;
     let mut reader = BufReader::new(file);
-    let frame = read_frame_bounded(&mut reader, max_bytes).map_err(|error| match error {
-        FrameReadError::Partial | FrameReadError::BadCrc { .. } | FrameReadError::ZeroedHeader => {
-            corrupt(format!("stored chunk frame at offset {offset} is torn"))
-        }
-        FrameReadError::Semantic(error) | FrameReadError::Io(error) => error,
-    })?;
+    let frame = read_frame_in_extent(&mut reader, max_bytes, available, decode).map_err(
+        |error| match error {
+            FrameReadError::Partial
+            | FrameReadError::BadCrc { .. }
+            | FrameReadError::ZeroedHeader => {
+                corrupt(format!("stored chunk frame at offset {offset} is torn"))
+            }
+            FrameReadError::Semantic(error) | FrameReadError::Io(error) => error,
+        },
+    )?;
     if frame.kind != RecordKind::Chunk {
         return Err(corrupt(format!(
             "index offset {offset} points to a root record"
@@ -2257,9 +2379,11 @@ fn validate_catalog_with_staged(
 }
 
 fn validate_catalog_against_index(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     index: &HashMap<Hash, RecordLocation>,
     catalog_address: Hash,
+    file_end: Option<u64>,
+    mut decode: Option<&mut MountDecodeBudget>,
 ) -> GraphStoreResult<RootCatalog> {
     let location = index.get(&catalog_address).copied().ok_or_else(|| {
         GraphStoreError::new(
@@ -2267,7 +2391,8 @@ fn validate_catalog_against_index(
             format!("root catalog {catalog_address} is missing"),
         )
     })?;
-    let bytes = load_chunk_at(file, location.offset)?;
+    let bytes =
+        load_chunk_at_with_bounds(file, location.offset, None, file_end, decode.as_deref_mut())?;
     ensure_address(catalog_address, &bytes)?;
     let catalog = RootCatalog::from_bytes(&bytes)?;
     if catalog.address()? != catalog_address {
@@ -2284,7 +2409,13 @@ fn validate_catalog_against_index(
                 format!("root catalog entry {name:?} points to missing chunk {address}"),
             )
         })?;
-        let bytes = load_chunk_at(file, location.offset)?;
+        let bytes = load_chunk_at_with_bounds(
+            file,
+            location.offset,
+            None,
+            file_end,
+            decode.as_deref_mut(),
+        )?;
         ensure_address(*address, &bytes)?;
     }
     Ok(catalog)
@@ -2321,6 +2452,15 @@ fn read_frame(reader: &mut impl Read) -> Result<DecodedFrame, FrameReadError> {
 fn read_frame_bounded(
     reader: &mut impl Read,
     max_bytes: Option<usize>,
+) -> Result<DecodedFrame, FrameReadError> {
+    read_frame_in_extent(reader, max_bytes, None, None)
+}
+
+fn read_frame_in_extent(
+    reader: &mut impl Read,
+    max_bytes: Option<usize>,
+    available: Option<u64>,
+    decode: Option<&mut MountDecodeBudget>,
 ) -> Result<DecodedFrame, FrameReadError> {
     let mut fixed = [0_u8; RECORD_HEADER_LEN];
     read_exact_classified(reader, &mut fixed)?;
@@ -2372,6 +2512,23 @@ fn read_frame_bounded(
             "chunk frame exceeds admitted read bytes",
         )));
     }
+    let frame_len = u64::try_from(
+        RECORD_HEADER_LEN
+            .checked_add(RECORD_ENCODED_LEN_LEN)
+            .and_then(|length| length.checked_add(encoded_len))
+            .and_then(|length| length.checked_add(RECORD_CRC_LEN))
+            .ok_or_else(size_overflow)
+            .map_err(FrameReadError::Semantic)?,
+    )
+    .map_err(|_| FrameReadError::Semantic(size_overflow()))?;
+    if available.is_some_and(|available| frame_len > available) {
+        return Err(FrameReadError::Partial);
+    }
+    if let Some(decode) = decode {
+        decode
+            .charge(decoded_len)
+            .map_err(FrameReadError::Semantic)?;
+    }
     let mut encoded = Vec::with_capacity(encoded_len);
     (&mut *reader)
         .take(u64::try_from(encoded_len).map_err(|_| FrameReadError::Semantic(size_overflow()))?)
@@ -2399,15 +2556,6 @@ fn read_frame_bounded(
     let mut crc_input = fixed.to_vec();
     crc_input.extend_from_slice(&encoded_len_bytes);
     crc_input.extend_from_slice(&encoded);
-    let frame_len = u64::try_from(
-        RECORD_HEADER_LEN
-            .checked_add(RECORD_ENCODED_LEN_LEN)
-            .and_then(|length| length.checked_add(encoded_len))
-            .and_then(|length| length.checked_add(RECORD_CRC_LEN))
-            .ok_or_else(size_overflow)
-            .map_err(FrameReadError::Semantic)?,
-    )
-    .map_err(|_| FrameReadError::Semantic(size_overflow()))?;
     if crc32fast::hash(&crc_input) != expected_crc {
         return Err(FrameReadError::BadCrc { frame_len });
     }

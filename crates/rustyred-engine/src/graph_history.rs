@@ -875,7 +875,7 @@ impl PinnedGraphHistory {
 /// Published graph descriptors for point reads at one accepted transaction.
 /// Callers hold the underlying store's reclamation lease for this view.
 pub struct PinnedGraphHead {
-    store: Arc<dyn UnifiedChunkStore>,
+    store: Arc<dyn ChunkStore>,
     transaction: u64,
     logical_commit: Hash,
     logical_tree: GraphProllyTree,
@@ -886,7 +886,7 @@ pub struct PinnedGraphHead {
 
 impl PinnedGraphHead {
     pub(crate) fn new(
-        store: Arc<dyn UnifiedChunkStore>,
+        store: Arc<dyn ChunkStore>,
         transaction: u64,
         logical_commit: Hash,
         graph_version: u64,
@@ -947,7 +947,7 @@ impl PinnedGraphHead {
 
     fn record(&self, key: &str, byte_limit: usize) -> GraphStoreResult<Option<GraphPayloadRecord>> {
         graph_payload_at_with_limit(
-            self.store.as_chunk_store(),
+            self.store.as_ref(),
             &self.logical_tree,
             &self.payload_tree,
             self.graph_version,
