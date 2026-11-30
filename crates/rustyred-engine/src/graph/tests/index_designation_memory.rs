@@ -159,9 +159,9 @@ fn repeated_ordered_designation_leaves_the_graph_and_transaction_unchanged() {
 
 #[test]
 fn relational_discovery_and_id_reads_leave_cold_payloads_borrowed() {
-    use crate::{AccessMethodRegistry, EdgeRecord, RelationalLens};
+    use crate::{AccessMethodRegistry, EdgeRecord, GraphRead, RelationalLens};
 
-    fn measure(payload_bytes: usize) -> usize {
+    fn measure(payload_bytes: usize) -> (usize, usize) {
         let mut graph = RedCoreGraphStore::memory();
         graph
             .upsert_node(NodeRecord::new("hot", ["Item"], json!({"score": 7})))
@@ -184,12 +184,20 @@ fn relational_discovery_and_id_reads_leave_cold_payloads_borrowed() {
                 json!({"body": "z".repeat(payload_bytes)}),
             ))
             .unwrap();
-        requested_bytes(|| {
+        let mut expected_nodes = Vec::new();
+        let mut expected_edges = Vec::new();
+        let owned = requested_bytes(|| {
+            expected_nodes.extend(graph.live_node_records().into_iter().map(|node| node.id));
+            expected_edges.extend(graph.live_edge_records().into_iter().map(|edge| edge.id));
+            expected_nodes.sort();
+            expected_edges.sort();
+        });
+        let borrowed = requested_bytes(|| {
             let lens =
                 RelationalLens::from_graph_with_access_methods(&graph, AccessMethodRegistry::new())
                     .unwrap();
-            assert_eq!(lens.relation("nodes").unwrap().row_ids(), ["cold", "hot"]);
-            assert_eq!(lens.relation("edges").unwrap().row_ids(), ["cold-edge"]);
+            assert_eq!(lens.relation("nodes").unwrap().row_ids(), expected_nodes);
+            assert_eq!(lens.relation("edges").unwrap().row_ids(), expected_edges);
             let archive = lens.relation("archive_entry").unwrap();
             assert!(archive
                 .schema
@@ -209,11 +217,13 @@ fn relational_discovery_and_id_reads_leave_cold_payloads_borrowed() {
                     .properties["score"],
                 7
             );
-        })
+        });
+        (borrowed, owned)
     }
 
-    let small = measure(1);
-    let large = measure(1024 * 1024);
-    eprintln!("relational discovery, ids and hot lookup allocated {small} / {large} bytes");
+    let (small, _) = measure(1);
+    let (large, owned) = measure(1024 * 1024);
+    assert!(owned >= 3 * 1024 * 1024);
+    eprintln!("relational discovery, ids and hot lookup allocated {small} / {large} bytes (owned enumeration requested {owned})");
     assert!(large.saturating_sub(small) < ALLOCATION_BUDGET);
 }
