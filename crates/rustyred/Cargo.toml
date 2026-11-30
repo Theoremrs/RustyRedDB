@@ -24,6 +24,10 @@ sha2 = "0.10"
 name = "rr_roundtrip"
 harness = false
 
+[[example]]
+name = "extension_conformance"
+test = true
+
 [features]
 # Explicit diagnostic hooks for release failure oracles; absent in normal builds.
 test-fault-injection = ["rustyred-engine/test-fault-injection"]
