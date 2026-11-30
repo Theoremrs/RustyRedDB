@@ -164,6 +164,7 @@ pub(crate) fn sorted_values(values: Option<&BTreeSet<String>>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[cfg(feature = "redis-store")]
 pub(crate) fn merge_candidates(
     candidates: &mut Option<BTreeSet<String>>,
     next: Option<BTreeSet<String>>,

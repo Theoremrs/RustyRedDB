@@ -74,16 +74,15 @@ impl MemoryDocumentQuery {
         self
     }
 
-    fn normalized_tenant_slug(&self) -> String {
-        self.tenant_slug.trim().to_string()
+    fn normalized_tenant_slug(&self) -> &str {
+        self.tenant_slug.trim()
     }
 
-    fn normalized_status(&self) -> Option<String> {
+    fn normalized_status(&self) -> Option<&str> {
         self.status
             .as_deref()
             .map(str::trim)
             .filter(|status| !status.is_empty())
-            .map(str::to_string)
     }
 
     fn since(&self) -> &str {
@@ -102,8 +101,9 @@ impl MemoryDocumentQuery {
 /// Application-level graph lens for ordered memory-document reads.
 ///
 /// The graph remains the only value authority. The registered ordered access
-/// method retains lexicographic `updated_at` keys and node ids, while every
-/// returned record is resolved from `GraphRead` after the index scan.
+/// method retains lexicographic `updated_at` keys and node IDs. Cached native
+/// queries read bounded candidate batches, then resolve each through `GraphRead`
+/// with the index lock released. Custom methods can use their original scan.
 pub struct MemoryDocumentLens<'g, G: GraphRead> {
     graph: &'g G,
     access_methods: Arc<AccessMethodRegistry>,
@@ -136,19 +136,51 @@ impl<'g, G: GraphRead> MemoryDocumentLens<'g, G> {
             return Ok(Vec::new());
         }
         let requested_status = query.normalized_status();
+        let (column, prefix) = if let Some(status) = requested_status {
+            (
+                TENANT_STATUS_UPDATED_AT_COLUMN,
+                composite_prefix(&[tenant_slug, status]),
+            )
+        } else {
+            (TENANT_UPDATED_AT_COLUMN, composite_prefix(&[tenant_slug]))
+        };
+        let lower = format!("{prefix}{since}");
+        let upper = if before.is_empty() {
+            // The composite prefix ends in ASCII '|'. Advancing that delimiter
+            // bounds its entire range without inspecting any later namespace.
+            let mut upper = prefix.clone();
+            upper.pop();
+            upper.push('}');
+            upper
+        } else {
+            format!("{prefix}{before}")
+        };
+        let limit = query.bounded_limit();
+        // A small minimum amortizes seeks if residual filters reject many IDs.
+        let candidate_limit = limit.clamp(16, 64);
+        let resolve = |node_id: String| {
+            let node = self.graph.get_node(&node_id)?;
+            let properties = &node.properties;
+            if normalized_string_property(properties, TENANT_COLUMN) != Some(tenant_slug) {
+                return None;
+            }
+            let status = normalized_status(properties);
+            if requested_status.is_some_and(|requested| requested != status)
+                || (!query.include_deleted && status == "deleted")
+            {
+                return None;
+            }
+            let updated_at =
+                normalized_string_property(properties, UPDATED_AT_COLUMN).unwrap_or_default();
+            if (!since.is_empty() && updated_at < since)
+                || (!before.is_empty() && updated_at >= before)
+            {
+                return None;
+            }
+            Some(node.clone())
+        };
         for _ in 0..MAX_VERSION_RETRIES {
             let graph_version = ensure_index_current(self.graph, &self.access_methods)?;
-            let (column, prefix) = if let Some(status) = requested_status.as_deref() {
-                (
-                    TENANT_STATUS_UPDATED_AT_COLUMN,
-                    composite_prefix(&[tenant_slug.as_str(), status]),
-                )
-            } else {
-                (
-                    TENANT_UPDATED_AT_COLUMN,
-                    composite_prefix(&[tenant_slug.as_str()]),
-                )
-            };
             let ordered = self
                 .access_methods
                 .methods()
@@ -159,44 +191,40 @@ impl<'g, G: GraphRead> MemoryDocumentLens<'g, G> {
                         "registered memory-document ordered access method is missing",
                     )
                 })?;
-            let ordered_ids = ordered
-                .scan(
+            let mut nodes = Vec::new();
+            let mut after = None;
+            loop {
+                let Some(page) = ordered.scan_text_page_desc(
                     MEMORY_DOCUMENT_RELATION,
-                    &Predicate::Prefix {
-                        column: column.to_string(),
-                        prefix,
-                    },
+                    column,
+                    lower.as_str()..upper.as_str(),
+                    after.as_ref(),
+                    candidate_limit,
                 )?
-                .rows;
-            let mut nodes = Vec::with_capacity(query.bounded_limit().min(ordered_ids.len()));
-            for node_id in ordered_ids.into_iter().rev() {
-                let Some(node) = self.graph.get_node(&node_id).cloned() else {
-                    continue;
+                else {
+                    nodes = ordered
+                        .scan(
+                            MEMORY_DOCUMENT_RELATION,
+                            &Predicate::Prefix {
+                                column: column.to_string(),
+                                prefix: prefix.clone(),
+                            },
+                        )?
+                        .rows
+                        .into_iter()
+                        .rev()
+                        .filter_map(&resolve)
+                        .take(limit)
+                        .collect();
+                    break;
                 };
-                if normalized_string_property(&node.properties, TENANT_COLUMN).as_deref()
-                    != Some(tenant_slug.as_str())
-                {
-                    continue;
-                }
-                let status = normalized_status(&node.properties);
-                if requested_status
-                    .as_deref()
-                    .is_some_and(|requested| requested != status)
-                    || (!query.include_deleted && status == "deleted")
-                {
-                    continue;
-                }
-                let updated_at = normalized_string_property(&node.properties, UPDATED_AT_COLUMN)
-                    .unwrap_or_default();
-                if (!since.is_empty() && updated_at.as_str() < since)
-                    || (!before.is_empty() && updated_at.as_str() >= before)
-                {
-                    continue;
-                }
-                nodes.push(node);
-                if nodes.len() >= query.bounded_limit() {
+                let remaining = limit - nodes.len();
+                nodes.reserve(page.rows.len().min(remaining));
+                nodes.extend(page.rows.into_iter().filter_map(&resolve).take(remaining));
+                if nodes.len() == limit || page.resume_after.is_none() {
                     break;
                 }
+                after = page.resume_after;
             }
             if self.graph.graph_version() == graph_version
                 && self.access_methods.is_current(graph_version)
@@ -219,18 +247,14 @@ pub fn query_memory_documents<G: GraphRead>(
     MemoryDocumentLens::bind(graph)?.query(query)
 }
 
-fn normalized_string_property(properties: &Value, key: &str) -> Option<String> {
-    properties
-        .get(key)?
-        .as_str()
-        .map(str::trim)
-        .map(str::to_string)
+fn normalized_string_property<'a>(properties: &'a Value, key: &str) -> Option<&'a str> {
+    properties.get(key)?.as_str().map(str::trim)
 }
 
-fn normalized_status(properties: &Value) -> String {
+fn normalized_status(properties: &Value) -> &str {
     normalized_string_property(properties, STATUS_COLUMN)
         .filter(|status| !status.is_empty())
-        .unwrap_or_else(|| "active".to_string())
+        .unwrap_or("active")
 }
 
 fn ensure_index_current<G: GraphRead>(
@@ -277,17 +301,13 @@ fn memory_document_access_row<G: GraphRead>(graph: &G, row_id: String) -> Option
         values: BTreeMap::from([
             (
                 TENANT_UPDATED_AT_COLUMN.to_string(),
-                ScalarValue::String(format!(
-                    "{}{}",
-                    composite_prefix(&[tenant.as_str()]),
-                    updated_at
-                )),
+                ScalarValue::String(format!("{}{}", composite_prefix(&[tenant]), updated_at)),
             ),
             (
                 TENANT_STATUS_UPDATED_AT_COLUMN.to_string(),
                 ScalarValue::String(format!(
                     "{}{}",
-                    composite_prefix(&[tenant.as_str(), status.as_str()]),
+                    composite_prefix(&[tenant, status]),
                     updated_at
                 )),
             ),

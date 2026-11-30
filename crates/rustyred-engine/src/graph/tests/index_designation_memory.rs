@@ -74,6 +74,52 @@ fn unrelated_records() -> impl Iterator<Item = NodeRecord> {
 }
 
 #[test]
+fn cached_memory_document_page_bounds_candidate_and_payload_allocations() {
+    let mut store = InMemoryGraphStore::new();
+    let long_id = "document".repeat(20);
+    for number in 0..512 {
+        store
+            .upsert_node(NodeRecord::new(
+                format!("{long_id}:{number:04}"),
+                ["MemoryDocument"],
+                json!({"tenant_slug": "a", "status": "active", "updated_at": format!("{number:04}")}),
+            ))
+            .unwrap();
+    }
+    for number in 512..536 {
+        store
+            .upsert_node(NodeRecord::new(
+                format!("{long_id}:{number:04}"),
+                ["MemoryDocument"],
+                json!({
+                    "tenant_slug": "a",
+                    "status": "deleted",
+                    "updated_at": format!("{number:04}"),
+                    "content": "x".repeat(PAYLOAD_BYTES),
+                }),
+            ))
+            .unwrap();
+    }
+    let expected_id = format!("{long_id}:0511");
+    let query = crate::MemoryDocumentQuery::tenant("a").with_limit(1);
+    store
+        .try_memory_documents_by_updated_at(query.clone())
+        .unwrap();
+    let measure = |query| {
+        requested_bytes(|| {
+            let result = store.try_memory_documents_by_updated_at(query).unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].id, expected_id);
+        })
+    };
+
+    let status_page_bytes = measure(query.clone().with_status("active"));
+    let all_statuses_page_bytes = measure(query);
+    eprintln!("memory document page allocations status={status_page_bytes}B all_statuses={all_statuses_page_bytes}B");
+    assert!(status_page_bytes <= ALLOCATION_BUDGET && all_statuses_page_bytes <= ALLOCATION_BUDGET);
+}
+
+#[test]
 fn recovered_vector_designation_does_not_copy_unrelated_records() {
     let mut baseline = InMemoryGraphStore::new();
     for (id, embedding) in [("doc:a", [1, 0]), ("doc:b", [0, 1]), ("doc:gone", [1, 1])] {
@@ -381,4 +427,43 @@ fn scoped_relational_index_build_visits_only_selected_row_bodies() {
         .unwrap()
         .rows
         .is_empty());
+}
+
+#[test]
+fn limited_node_queries_borrow_their_candidate_ids() {
+    use crate::NodeQuery;
+
+    fn measure(unrelated: usize) -> [usize; 3] {
+        let mut graph = InMemoryGraphStore::new();
+        for index in 0..=unrelated {
+            let mut record =
+                NodeRecord::new(format!("row-{index:04}"), ["Item"], Default::default());
+            record.properties["owner"] = if index == 0 { "selected" } else { "other" }.into();
+            graph.upsert_node(record).unwrap();
+        }
+        [
+            NodeQuery::default().with_limit(1),
+            NodeQuery::label("Item").with_limit(1),
+            NodeQuery::label("Item")
+                .with_property("owner", "selected".into())
+                .with_limit(1),
+        ]
+        .map(|query| {
+            requested_bytes(|| {
+                let rows = graph.query_nodes(query);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].id, "row-0000");
+            })
+        })
+    }
+
+    let small = measure(16);
+    let large = measure(2048);
+    eprintln!("one-row queries allocated {small:?} / {large:?} bytes");
+    for (small, large) in small.into_iter().zip(large) {
+        assert!(
+            large <= small + 4096,
+            "candidate allocation grew from {small} to {large}"
+        );
+    }
 }
