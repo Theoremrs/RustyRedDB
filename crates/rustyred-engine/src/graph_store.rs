@@ -3573,15 +3573,7 @@ impl RedCoreGraphStore {
                 "retained graph point key is outside the supported byte bounds",
             ));
         }
-        let head = self.published_graph_descriptors()?.map_or(
-            GraphFeedPosition::GENESIS,
-            |(pack, payload)| GraphFeedPosition {
-                transaction: self.last_txn_id,
-                commit: Some(pack.commit.commit_hash),
-                logical_root: Some(pack.tree.root),
-                payload_root: Some(payload.root),
-            },
-        );
+        let descriptors = self.published_graph_descriptors()?;
         let (catalog, _lease) = journal.retain_reads_at_root()?;
         let mut reader = ProllyReader::bounded(
             journal as &dyn ChunkStore,
@@ -3608,8 +3600,8 @@ impl RedCoreGraphStore {
             ));
         }
         if let Some(catalog) = catalog {
-            let expected_root = match head.logical_root {
-                Some(address) => address,
+            let expected_root = match descriptors {
+                Some((pack, _)) => pack.tree.root,
                 None => Hash::of(&canonical_leaf_preimage(&[])?),
             };
             if catalog.graph_root()? != expected_root {
@@ -3622,7 +3614,8 @@ impl RedCoreGraphStore {
         crate::graph_history::feed::read_retained_node(
             &mut reader,
             self.history_root,
-            head,
+            self.last_txn_id,
+            descriptors,
             expected,
             id,
         )

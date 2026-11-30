@@ -294,3 +294,23 @@ fn retained_node_rejects_an_authenticated_payload_from_a_newer_version() -> Grap
     assert_eq!(error.code, "graph_payload_version_mismatch");
     Ok(())
 }
+
+#[test]
+fn retained_node_compares_the_version_and_complete_tree_descriptors() -> GraphStoreResult<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut graph = RedCoreGraphStore::open(dir.path(), RedCoreOptions::default())?;
+    graph.set_control_events(false);
+    write(&mut graph, 1)?;
+    let revision = graph.revision_roots()?.unwrap();
+    let (pack, payload) = graph.published_graph_descriptors()?.unwrap();
+    let version = pack.manifest.graph_version;
+    assert!(revision.matches_graph_descriptors(version, &pack.tree, payload));
+    assert!(!revision.matches_graph_descriptors(version + 1, &pack.tree, payload));
+    let mut other_tree = pack.tree.clone();
+    other_tree.entries_total += 1;
+    assert!(!revision.matches_graph_descriptors(version, &other_tree, payload));
+    let mut other_payload = payload.clone();
+    other_payload.entries_total += 1;
+    assert!(!revision.matches_graph_descriptors(version, &pack.tree, &other_payload));
+    Ok(())
+}
