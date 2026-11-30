@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use rustyred_thg_core::{GraphStoreError, NeighborHit, NeighborQuery, NodeQuery, NodeRecord};
+use rustyred_thg_core::{
+    GraphRead, GraphStoreError, NeighborHit, NeighborQuery, NodeQuery, NodeRecord,
+};
 use rustyred_thg_query::{
     classify_ast, execute_read, parse_cypher_pest, write_clause_name, ClauseClass, CypherGraph,
     PlanSteeringState,
@@ -29,6 +31,13 @@ impl CypherGraph for Adapter<'_> {
 
     fn query_nodes(&self, query: NodeQuery) -> Result<Vec<NodeRecord>, GraphStoreError> {
         self.graph.query_nodes(query)
+    }
+
+    fn matching_node_refs(
+        &self,
+        query: &NodeQuery,
+    ) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        self.graph.query_node_refs(query)
     }
 
     fn neighbors(&self, query: NeighborQuery) -> Result<Vec<NeighborHit>, GraphStoreError> {

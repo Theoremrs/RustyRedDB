@@ -116,6 +116,15 @@ pub trait GraphRead {
     }
 
     fn query_nodes(&self, query: NodeQuery) -> Vec<NodeRecord>;
+
+    /// Lend the same matching records and order as `query_nodes` when the
+    /// adapter can borrow them. Otherwise callers use the owned query.
+    fn query_node_refs(
+        &self,
+        _query: &NodeQuery,
+    ) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        None
+    }
     fn neighbors(&self, query: NeighborQuery) -> Vec<NeighborHit>;
     fn stats(&self) -> GraphStats;
 }
@@ -244,6 +253,13 @@ where
 
     fn query_nodes(&self, query: NodeQuery) -> Vec<NodeRecord> {
         T::query_nodes(*self, query)
+    }
+
+    fn query_node_refs(
+        &self,
+        query: &NodeQuery,
+    ) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        T::query_node_refs(*self, query)
     }
 
     fn neighbors(&self, query: NeighborQuery) -> Vec<NeighborHit> {
