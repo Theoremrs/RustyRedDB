@@ -217,3 +217,64 @@ fn relational_discovery_and_id_reads_leave_cold_payloads_borrowed() {
     eprintln!("relational discovery, ids and hot lookup allocated {small} / {large} bytes");
     assert!(large.saturating_sub(small) < ALLOCATION_BUDGET);
 }
+
+#[test]
+fn indexed_relational_query_allocations_follow_matching_rows() {
+    use crate::{
+        execute_query, Predicate, Projection, QueryIr, QueryRelation, RelationalLens, ScalarValue,
+    };
+
+    fn measure(cold_rows: usize) -> usize {
+        let mut graph = InMemoryGraphStore::new();
+        graph
+            .upsert_node(NodeRecord::new(
+                "hot",
+                ["Item"],
+                json!({"owner": "mine", "kind": "hot"}),
+            ))
+            .unwrap();
+        for row in 0..cold_rows {
+            graph
+                .upsert_node(NodeRecord::new(
+                    format!("cold-{row}"),
+                    ["Item"],
+                    json!({"owner": "theirs", "kind": "cold"}),
+                ))
+                .unwrap();
+        }
+        let lens = RelationalLens::bind(&graph).unwrap();
+        let query = QueryIr {
+            relations: vec![QueryRelation {
+                alias: "i".into(),
+                relation: "item".into(),
+                predicates: vec![
+                    Predicate::Equals {
+                        column: "owner".into(),
+                        value: ScalarValue::String("mine".into()),
+                    },
+                    Predicate::Equals {
+                        column: "kind".into(),
+                        value: ScalarValue::String("hot".into()),
+                    },
+                ],
+            }],
+            projection: vec![Projection {
+                alias: "i".into(),
+                column: "id".into(),
+            }],
+            ..Default::default()
+        };
+        requested_bytes(|| {
+            let result = execute_query(&lens, query).unwrap();
+            assert_eq!(result.rows.len(), 1);
+            assert!(result.trace.used_roaring_bitmaps);
+            assert_eq!(result.trace.full_relation_scans, 0);
+            assert_eq!(result.trace.bitmap_intersections, 1);
+        })
+    }
+
+    let small = measure(16);
+    let large = measure(2048);
+    eprintln!("two-filter indexed query allocated {small} / {large} bytes");
+    assert!(large.saturating_sub(small) < ALLOCATION_BUDGET);
+}

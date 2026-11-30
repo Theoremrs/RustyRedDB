@@ -88,6 +88,23 @@ impl<G: GraphRead> ResolvedRelation<'_, G> {
         }
     }
 
+    /// Access-method candidates are physical graph IDs. Logical row aliases
+    /// accepted by `get` must not introduce extra rows into a scan.
+    pub(crate) fn contains_storage_id(&self, id: &str) -> bool {
+        match self.source {
+            RelationSource::AllNodes => self.graph.get_node(id).is_some(),
+            RelationSource::AllEdges => self.graph.get_edge(id).is_some(),
+            RelationSource::Label(label) => self
+                .graph
+                .get_node(id)
+                .is_some_and(|node| node_has_label_folded(node, label)),
+            RelationSource::EdgeType(kind) => self
+                .graph
+                .get_edge(id)
+                .is_some_and(|edge| edge.edge_type.eq_ignore_ascii_case(kind)),
+        }
+    }
+
     pub fn rows(&self) -> impl Iterator<Item = ResolvedRow> + '_ {
         self.row_ids()
             .into_iter()

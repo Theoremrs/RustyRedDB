@@ -762,17 +762,7 @@ fn candidate_rows<G: GraphRead>(
         }
         return Ok(relation.row_ids());
     }
-    let row_ord = relation
-        .row_ids()
-        .into_iter()
-        .enumerate()
-        .map(|(index, id)| (id, index as u32))
-        .collect::<BTreeMap<_, _>>();
-    let ord_row = row_ord
-        .iter()
-        .map(|(row, ord)| (*ord, row.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let mut bitmaps = Vec::new();
+    let mut candidates = None;
     let mut residual_only = false;
     for predicate in filter_predicates {
         // Modality filters (geo / full-text / expand) resolve over-approximate candidate ids from
@@ -782,7 +772,7 @@ fn candidate_rows<G: GraphRead>(
         {
             match result {
                 ModalityFilterResult::Ids(ids) => {
-                    bitmaps.push(row_ids_to_bitmap(ids.iter(), &row_ord));
+                    intersect_row_ids(&mut candidates, ids, trace)?;
                 }
                 ModalityFilterResult::ResidualOnly => residual_only = true,
             }
@@ -816,20 +806,21 @@ fn candidate_rows<G: GraphRead>(
         }
         let Some((method, cost)) = best else {
             trace.full_relation_scans += 1;
+            let ids = relation.row_ids();
+            let count = ids.len();
             let scan = AccessPathTrace {
                 relation: relation_query.relation.clone(),
                 alias: relation_query.alias.clone(),
                 predicate: predicate.kind_name().to_string(),
                 method: "full_scan".to_string(),
-                est_rows: relation.row_ids().len() as f64,
-                est_work: relation.row_ids().len() as f64,
-                returned_rows: relation.row_ids().len(),
-                visited_rows: relation.row_ids().len(),
+                est_rows: count as f64,
+                est_work: count as f64,
+                returned_rows: count,
+                visited_rows: count,
             };
             trace.access_paths_considered.push(scan.clone());
             trace.access_paths.push(scan);
-            let relation_row_ids = relation.row_ids();
-            bitmaps.push(row_ids_to_bitmap(relation_row_ids.iter(), &row_ord));
+            intersect_row_ids(&mut candidates, ids, trace)?;
             continue;
         };
         let stream = method.scan(&relation_query.relation, predicate)?;
@@ -844,29 +835,17 @@ fn candidate_rows<G: GraphRead>(
             visited_rows: stream.visited,
         });
         push_epistemic_columnar_filter_trace(store, relation_query, predicate, trace)?;
-        bitmaps.push(row_ids_to_bitmap(stream.rows.iter(), &row_ord));
+        intersect_row_ids(&mut candidates, stream.rows, trace)?;
     }
 
-    if bitmaps.is_empty() {
-        // Only residual-only filters ran (e.g. a geo predicate with no addressable spatial index):
-        // scan the relation and let the residual exact checks in `row_matches` decide membership.
-        if residual_only {
-            trace.full_relation_scans += 1;
-        }
-        return Ok(relation.row_ids());
+    if let Some(mut ids) = candidates {
+        ids.retain(|id| relation.contains_storage_id(id));
+        return Ok(ids);
     }
-
-    let mut iter = bitmaps.into_iter();
-    let mut bitmap = iter.next().unwrap_or_default();
-    for next in iter {
-        bitmap &= next;
-        trace.bitmap_intersections += 1;
-        trace.used_roaring_bitmaps = true;
+    if residual_only {
+        trace.full_relation_scans += 1;
     }
-    Ok(bitmap
-        .iter()
-        .filter_map(|ord| ord_row.get(&ord).cloned())
-        .collect())
+    Ok(relation.row_ids())
 }
 
 /// Outcome of resolving a modality filter predicate against the live subsystem.
@@ -976,17 +955,45 @@ fn push_modality_access_path(
     });
 }
 
-fn row_ids_to_bitmap<'a>(
-    rows: impl Iterator<Item = &'a RowId>,
-    row_ord: &BTreeMap<RowId, u32>,
-) -> RoaringBitmap {
-    let mut bitmap = RoaringBitmap::new();
+/// Assign transient bitmap ordinals only to candidates from an access path.
+fn intersect_row_ids(
+    candidates: &mut Option<Vec<RowId>>,
+    mut rows: Vec<RowId>,
+    trace: &mut PlanTrace,
+) -> GraphStoreResult<()> {
+    let Some(current) = candidates else {
+        rows.sort_unstable();
+        rows.dedup();
+        *candidates = Some(rows);
+        return Ok(());
+    };
+    if rows.len() < current.len() {
+        std::mem::swap(current, &mut rows);
+        current.sort_unstable();
+        current.dedup();
+    }
+    let mut common = RoaringBitmap::new();
     for row in rows {
-        if let Some(ord) = row_ord.get(row) {
-            bitmap.insert(*ord);
+        if let Ok(index) = current.binary_search(&row) {
+            let ordinal = u32::try_from(index).map_err(|_| {
+                GraphStoreError::new(
+                    "candidate_ordinal_overflow",
+                    "query intersection exceeds the Roaring ordinal space",
+                )
+            })?;
+            common.insert(ordinal);
         }
     }
-    bitmap
+    let mut retained = common.iter().map(|index| index as usize).peekable();
+    let mut index = 0;
+    current.retain(|_| {
+        let keep = retained.next_if_eq(&index).is_some();
+        index += 1;
+        keep
+    });
+    trace.bitmap_intersections += 1;
+    trace.used_roaring_bitmaps = true;
+    Ok(())
 }
 
 fn push_epistemic_columnar_filter_trace<G: GraphRead>(
