@@ -1337,6 +1337,68 @@ fn memory_document_lens_accepts_custom_ordered_prefix_scans() {
 }
 
 #[test]
+fn memory_document_lens_refuses_a_repeated_custom_page_cursor() {
+    use crate::access_method::{
+        AccessMethod, AccessMethodRegistry, AccessMethodRow, AmResult, Cost, OrderedTextPage,
+        Predicate, RowChange, RowId, RowIdStream,
+    };
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct RepeatedCursor(AtomicUsize);
+
+    impl AccessMethod for RepeatedCursor {
+        fn name(&self) -> &'static str {
+            "ordered"
+        }
+        fn supports(&self, _: &str, _: &Predicate) -> bool {
+            true
+        }
+        fn cost(&self, _: &str, _: &Predicate) -> Option<Cost> {
+            None
+        }
+        fn scan(&self, _: &str, _: &Predicate) -> AmResult<RowIdStream> {
+            panic!("paging method should not fall back to scan")
+        }
+        fn scan_text_page_desc(
+            &self,
+            _: &str,
+            _: &str,
+            range: Range<&str>,
+            _: Option<&(String, RowId)>,
+            _: usize,
+        ) -> AmResult<Option<OrderedTextPage>> {
+            assert!(
+                self.0.fetch_add(1, Ordering::Relaxed) < 2,
+                "repeated cursor was followed"
+            );
+            let id = "missing-node".to_string();
+            Ok(Some(OrderedTextPage {
+                rows: vec![id.clone()],
+                resume_after: Some((range.start.to_string(), id)),
+            }))
+        }
+        fn rebuild_from_graph_rows(&self, _: &[AccessMethodRow]) -> AmResult<()> {
+            Ok(())
+        }
+        fn on_write(&self, _: &RowChange) -> AmResult<()> {
+            Ok(())
+        }
+    }
+
+    let store = InMemoryGraphStore::new();
+    let mut registry = AccessMethodRegistry::new();
+    registry.register(RepeatedCursor::default());
+    let lens = crate::MemoryDocumentLens::bind_with_registry(&store, Arc::new(registry)).unwrap();
+    let error = lens
+        .query(MemoryDocumentQuery::tenant("a").with_limit(1))
+        .unwrap_err();
+    assert_eq!(error.code, "memory_document_ordered_page_invalid");
+}
+
+#[test]
 fn memory_documents_by_updated_at_excludes_nodes_that_expire_after_indexing() {
     let mut store = InMemoryGraphStore::new();
     let expires_at_ms = now_ms().saturating_add(250);

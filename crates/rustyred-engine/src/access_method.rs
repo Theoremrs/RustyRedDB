@@ -324,8 +324,8 @@ pub type AmResult<T> = GraphStoreResult<T>;
 #[derive(Debug, Default)]
 pub struct OrderedTextPage {
     pub rows: Vec<RowId>,
-    /// Last `(indexed key, row ID)` when the page reached its limit. A follow-up
-    /// request can return an empty page if this was the last indexed tuple.
+    /// Last `(indexed key, row ID)` of a nonempty page when there may be more
+    /// candidates. A follow-up can return an empty page at the end of the index.
     pub resume_after: Option<(String, RowId)>,
 }
 
