@@ -780,7 +780,7 @@ fn candidate_rows<G: GraphRead>(
         }
         // Scalar / time predicate: choose the cheapest equivalent access method.
         let mut best: Option<(&dyn AccessMethod, Cost)> = None;
-        for method in store.access_methods().methods() {
+        for method in store.access_methods_for(&relation_query.relation) {
             if !method.supports(&relation_query.relation, predicate) {
                 continue;
             }

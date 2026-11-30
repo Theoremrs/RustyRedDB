@@ -289,3 +289,96 @@ fn indexed_relational_query_allocations_follow_matching_rows() {
     eprintln!("two-filter indexed query allocated {small} / {large} bytes");
     assert!(large.saturating_sub(small) < ALLOCATION_BUDGET);
 }
+
+#[test]
+fn scoped_relational_index_build_visits_only_selected_row_bodies() {
+    use crate::{
+        execute_query, Predicate, Projection, QueryIr, QueryRelation, RelationalLens, ScalarValue,
+    };
+
+    fn query(relation: &str, tag: &str) -> QueryIr {
+        QueryIr {
+            relations: vec![QueryRelation {
+                alias: "r".into(),
+                relation: relation.into(),
+                predicates: vec![Predicate::Equals {
+                    column: "tag".into(),
+                    value: ScalarValue::String(tag.into()),
+                }],
+            }],
+            projection: vec![Projection {
+                alias: "r".into(),
+                column: "id".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    let measure = |size| {
+        let mut graph = InMemoryGraphStore::new();
+        graph
+            .upsert_node(NodeRecord::new("hot", ["Active"], json!({"tag":"yes"})))
+            .unwrap();
+        graph
+            .upsert_node(NodeRecord::new(
+                "cold",
+                ["ArchiveEntry"],
+                json!({"tag":"other", "body":"x".repeat(size)}),
+            ))
+            .unwrap();
+        requested_bytes(|| {
+            let lens =
+                RelationalLens::for_relations(&graph, &["Active".into(), "active".into()]).unwrap();
+            let result = execute_query(&lens, query("active", "yes")).unwrap();
+            assert_eq!(result.rows[0].values["r.id"].as_str(), Some("hot"));
+            assert_eq!(result.trace.full_relation_scans, 0);
+            assert!(lens.relation("archive_entry").is_some());
+        })
+    };
+    let small = measure(1);
+    let large = measure(3 * 1024 * 1024);
+    eprintln!("scoped index open and query allocated {small} / {large} bytes");
+    assert!(large.saturating_sub(small) < ALLOCATION_BUDGET);
+
+    let mut graph = InMemoryGraphStore::new();
+    graph
+        .upsert_node(NodeRecord::new(
+            "shared",
+            ["Active", "Archive"],
+            json!({"tag":"old"}),
+        ))
+        .unwrap();
+    let mut lens = RelationalLens::for_relations(graph, &["active".into()]).unwrap();
+    let other = execute_query(&lens, query("archive", "old")).unwrap();
+    assert_eq!(other.trace.full_relation_scans, 1);
+    assert_eq!(other.rows[0].values["r.id"].as_str(), Some("shared"));
+    {
+        let mut graph = lens.graph_mut();
+        graph
+            .upsert_node(NodeRecord::new(
+                "shared",
+                ["Active", "Archive"],
+                json!({"tag":"new"}),
+            ))
+            .unwrap();
+    }
+    assert!(execute_query(&lens, query("active", "old"))
+        .unwrap()
+        .rows
+        .is_empty());
+    let fresh = execute_query(&lens, query("active", "new")).unwrap();
+    assert_eq!(fresh.trace.full_relation_scans, 0);
+    assert_eq!(fresh.rows[0].values["r.id"].as_str(), Some("shared"));
+    let mut row = lens.relation("archive").unwrap().get("shared").unwrap();
+    row.values
+        .insert("tag".into(), ScalarValue::String("updated".into()));
+    row.properties["tag"] = json!("updated");
+    lens.upsert_row(row).unwrap();
+    let updated = execute_query(&lens, query("active", "updated")).unwrap();
+    assert_eq!(updated.trace.full_relation_scans, 0);
+    assert_eq!(updated.rows[0].values["r.id"].as_str(), Some("shared"));
+    assert!(execute_query(&lens, query("active", "new"))
+        .unwrap()
+        .rows
+        .is_empty());
+}

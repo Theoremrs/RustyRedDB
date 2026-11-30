@@ -5,8 +5,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::access_method::{
-    AccessMethodRegistry, AccessMethodRow, ColumnId, RankingRegistry, RelationId, RowChange,
-    RowChangeKind, RowId, ScalarValue,
+    AccessMethod, AccessMethodRegistry, AccessMethodRow, ColumnId, RankingRegistry, RelationId,
+    RowChange, RowChangeKind, RowId, ScalarValue,
 };
 use crate::cold_fragments::{is_epistemic_column, HotColumnGroup};
 use crate::graph::capability::{matching_edge_ids, matching_node_ids, GraphRead, GraphWrite};
@@ -145,6 +145,7 @@ impl<G: GraphRead> ResolvedRelation<'_, G> {
 /// No resolved rows or property values are reachable from this type.
 pub struct RelationalLens<G: GraphRead = InMemoryGraphStore> {
     definitions: BTreeMap<RelationId, RelationDefinition>,
+    indexed_relations: Option<BTreeSet<RelationId>>,
     access_methods: AccessMethodRegistry,
     ranking_methods: RankingRegistry,
     graph: G,
@@ -206,7 +207,20 @@ impl<'g, G: GraphRead> RelationalLens<&'g G> {
 
 impl<G: GraphRead> RelationalLens<G> {
     pub fn from_graph(graph: G) -> GraphStoreResult<Self> {
-        let lens = Self::from_graph_unindexed(graph, AccessMethodRegistry::with_native_defaults());
+        Self::from_graph_with_access_methods(graph, AccessMethodRegistry::with_native_defaults())
+    }
+
+    /// Bind the complete relational schema and build indexes for the named
+    /// relations. Other relations remain readable through the planner's scan.
+    pub fn for_relations(graph: G, relations: &[String]) -> GraphStoreResult<Self> {
+        let mut lens =
+            Self::from_graph_unindexed(graph, AccessMethodRegistry::with_native_defaults());
+        lens.indexed_relations = Some(
+            relations
+                .iter()
+                .map(|name| normalize_relation_id(name))
+                .collect(),
+        );
         lens.rebuild_access_methods()?;
         Ok(lens)
     }
@@ -223,6 +237,7 @@ impl<G: GraphRead> RelationalLens<G> {
     fn from_graph_unindexed(graph: G, access_methods: AccessMethodRegistry) -> Self {
         Self {
             definitions: discover_definitions(&graph),
+            indexed_relations: None,
             access_methods,
             ranking_methods: RankingRegistry::with_native_defaults(),
             graph,
@@ -285,13 +300,30 @@ impl<G: GraphRead> RelationalLens<G> {
         (!group.is_empty()).then_some(group)
     }
 
+    fn indexes_relation(&self, normalized: &str) -> bool {
+        self.indexed_relations
+            .as_ref()
+            .is_none_or(|names| names.contains(normalized))
+    }
+
+    pub(crate) fn access_methods_for(
+        &self,
+        relation: &str,
+    ) -> impl Iterator<Item = &dyn AccessMethod> {
+        let indexed = self.indexes_relation(&normalize_relation_id(relation));
+        self.access_methods.methods().filter(move |_| indexed)
+    }
+
     fn rebuild_access_methods(&self) -> GraphStoreResult<()> {
         if self.access_methods.methods().next().is_none() {
             self.access_methods.mark_current(self.graph.graph_version());
             return Ok(());
         }
         let mut rows = Vec::new();
-        for relation in self.relations() {
+        for relation in self
+            .relations()
+            .filter(|relation| self.indexes_relation(&relation.schema.relation))
+        {
             rows.extend(relation.rows().map(|row| AccessMethodRow {
                 relation: row.relation,
                 row_id: row.id,
@@ -312,6 +344,22 @@ impl<G: GraphRead> RelationalLens<G> {
 }
 
 impl<G: GraphRead + GraphWrite> RelationalLens<G> {
+    // A row write can affect multiple label aliases. A scoped registry rebuilds
+    // its admitted relations on the next planned read.
+    fn index_row_change(&self, change: impl FnOnce() -> RowChange) -> GraphStoreResult<()> {
+        if self.indexed_relations.is_some() {
+            self.access_methods.invalidate();
+            return Ok(());
+        }
+        self.access_methods.on_write(&change())
+    }
+
+    fn finish_index_writes(&self) {
+        if self.indexed_relations.is_none() {
+            self.access_methods.mark_current(self.graph.graph_version());
+        }
+    }
+
     pub fn graph_mut(&mut self) -> RelationalGraphMut<'_, G> {
         RelationalGraphMut {
             graph: &mut self.graph,
@@ -340,7 +388,7 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
             .and_then(|relation| relation.get(&row.id));
         let existing_storage_id = existing.as_ref().map(|existing| existing.id.clone());
         if let Some(existing) = &existing {
-            self.access_methods.on_write(&RowChange {
+            self.index_row_change(|| RowChange {
                 relation: relation_id.clone(),
                 row_id: existing.id.clone(),
                 values: existing.values.clone(),
@@ -376,14 +424,14 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
                 stored_row_id
             }
         };
-        self.access_methods.on_write(&RowChange {
+        self.index_row_change(|| RowChange {
             relation: relation_id.clone(),
             row_id: stored_row_id,
             values: row.values.clone(),
             properties: row.properties.clone(),
             kind: RowChangeKind::Upsert,
         })?;
-        self.access_methods.mark_current(self.graph.graph_version());
+        self.finish_index_writes();
         Ok(())
     }
 
@@ -395,7 +443,7 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
         else {
             return Ok(false);
         };
-        self.access_methods.on_write(&RowChange {
+        self.index_row_change(|| RowChange {
             relation: relation.clone(),
             row_id: existing.id.clone(),
             values: existing.values,
@@ -541,7 +589,7 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
                 self.graph.upsert_node(node)?;
             }
             for row in &rows {
-                self.access_methods.on_write(&RowChange {
+                self.index_row_change(|| RowChange {
                     relation: from.clone(),
                     row_id: row.id.clone(),
                     values: row.values.clone(),
@@ -579,7 +627,7 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
                         ),
                     ));
                 };
-                self.access_methods.on_write(&RowChange {
+                self.index_row_change(|| RowChange {
                     relation: destination.clone(),
                     row_id: renamed.id,
                     values: renamed.values,
@@ -587,7 +635,7 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
                     kind: RowChangeKind::Upsert,
                 })?;
             }
-            self.access_methods.mark_current(self.graph.graph_version());
+            self.finish_index_writes();
             return Ok(true);
         }
         Err(GraphStoreError::new(
