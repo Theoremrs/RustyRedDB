@@ -34,7 +34,9 @@ use crate::hooks::{
     MutationEdgeContext, MutationEdgeRecordContext, MutationEdgeTransition, MutationEvent,
     MutationKind, MutationNodeContext, MutationNodeTransition, MutationScopeContext,
 };
-use crate::journal::{JournalChunkStore, JournalCommitPolicy, JournalGraphWriterClaim};
+use crate::journal::{
+    verify_open_file_identity, JournalChunkStore, JournalCommitPolicy, JournalGraphWriterClaim,
+};
 use crate::mutation_log::{self, genesis_sync_root, MutationLog};
 use crate::mutation_log_pages::{MutationLogPages, PagedMutationAppend, PagedMutationLog};
 use crate::object_store::{safe_filename, DiskObjectStore, StagedRawPayload, UnifiedChunkStore};
@@ -2959,9 +2961,9 @@ impl RedCoreGraphStore {
         self.commit_batch_internal(batch, None, true, None)
     }
 
-    /// Resolve a scoped operation key from the currently accepted native catalog.
-    /// `None` is authoritative only on the exclusively mounted writable `.RR`
-    /// handle. A poisoned or unreadable journal returns its storage error.
+    /// Resolve a caller-scoped operation key from the accepted journal catalog.
+    /// An authoritative absence requires this graph to hold its native file
+    /// or directory writer claim. Unreadable journals return a storage error.
     pub fn lookup_committed_operation(
         &self,
         key: Hash,
@@ -2978,7 +2980,8 @@ impl RedCoreGraphStore {
     }
 
     /// Publish a nonempty node-upsert batch and its bounded result in one
-    /// native `.RR` catalog commit. Resolve matching retries before validating
+    /// catalog commit. Directory callers supply a key scoped to their
+    /// database authority. Resolve matching retries before validating
     /// a new batch or its expected root. The exclusive borrow serializes the
     /// check and publication with every operation on this graph writer.
     pub fn commit_operation(
@@ -3059,17 +3062,28 @@ impl RedCoreGraphStore {
     }
 
     fn operation_catalog(&self) -> GraphStoreResult<Option<(Hash, RootCatalog)>> {
-        let writer = self
-            .journal_graph_writer
-            .as_ref()
-            .filter(|_| self.native_operation_authority)
-            .ok_or_else(|| {
-                GraphStoreError::new(
-                    "redcore_operation_unsupported",
-                    "durable operations require an exclusively mounted writable native .RR graph",
-                )
-            })?;
-        writer.store().native_operation_catalog()
+        let unsupported = || {
+            GraphStoreError::new(
+                "redcore_operation_unsupported",
+                "durable operations require an exclusively opened native file or directory journal",
+            )
+        };
+        let writer = self.journal_graph_writer.as_ref().ok_or_else(unsupported)?;
+        if !self.native_operation_authority {
+            let (journal, directory_lock) = self
+                .journal
+                .as_ref()
+                .zip(self._directory_lock.as_ref())
+                .filter(|(journal, _)| writer.matches(journal))
+                .ok_or_else(unsupported)?;
+            verify_open_file_identity(
+                &directory_lock.file,
+                &directory_lock.process_key.join(REDCORE_LOCK_FILE),
+                "graph directory lock",
+            )?;
+            return journal.operation_catalog();
+        }
+        writer.store().operation_catalog()
     }
 
     /// Check that the resident graph can serve the current facade state.
@@ -8102,6 +8116,10 @@ mod graph_history_tests;
 #[cfg(all(test, unix))]
 #[path = "graph_legacy_request_history_tests.rs"]
 mod graph_legacy_request_history_tests;
+
+#[cfg(all(test, unix))]
+#[path = "graph_journal_operation_tests.rs"]
+mod graph_journal_operation_tests;
 
 #[cfg(all(test, unix))]
 #[path = "graph_retention_tests.rs"]

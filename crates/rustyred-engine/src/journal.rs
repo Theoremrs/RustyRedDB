@@ -692,12 +692,12 @@ impl JournalChunkStore {
 
     /// Read the authoritative catalog while the journal lock excludes a
     /// publication or compaction. A detached writer cannot give a definitive
-    /// answer about the configured native database.
-    pub(crate) fn native_operation_catalog(&self) -> GraphStoreResult<Option<(Hash, RootCatalog)>> {
+    /// answer about the configured journal.
+    pub(crate) fn operation_catalog(&self) -> GraphStoreResult<Option<(Hash, RootCatalog)>> {
         let mut state = self.lock_state()?;
         ensure_usable(&state)?;
         ensure_writable(&state)?;
-        verify_open_file_identity(&state.file, &self.inner.path, "journal")?;
+        self.verify_journal_identity(&state.file)?;
         let Some(root) = state.committed.as_ref().map(|committed| committed.root) else {
             return Ok(None);
         };
@@ -721,7 +721,11 @@ impl JournalChunkStore {
         if let Some(committed) = state.committed.clone() {
             validate_catalog_in_state(&mut state, committed.root)?;
         }
-        verify_open_file_identity(&state.file, &self.inner.path, "journal")?;
+        self.verify_journal_identity(&state.file)
+    }
+
+    fn verify_journal_identity(&self, file: &File) -> GraphStoreResult<()> {
+        verify_open_file_identity(file, &self.inner.path, "journal")?;
         match &self.inner._lock {
             Some(lock) => verify_open_file_identity(&lock.file, &lock.process_key, "journal lock"),
             // A read-only handle holds no lock file, so there is no second
@@ -2684,7 +2688,11 @@ fn compaction_temp_path(path: &Path) -> PathBuf {
     path.with_extension(format!("compact-{}-{sequence}.tmp", std::process::id()))
 }
 
-fn verify_open_file_identity(file: &File, path: &Path, kind: &str) -> GraphStoreResult<()> {
+pub(crate) fn verify_open_file_identity(
+    file: &File,
+    path: &Path,
+    kind: &str,
+) -> GraphStoreResult<()> {
     let open_handle = same_file::Handle::from_file(
         file.try_clone()
             .map_err(|error| journal_io("clone resident journal file", error))?,

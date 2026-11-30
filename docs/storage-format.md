@@ -37,6 +37,8 @@ The scoped key and request preimages each start with an ASCII domain and a zero 
 
 Absent hashes occupy zero-length fields. No receipt expiry, epoch reset, provider execution or cross-owner transaction is encoded. Older compaction walkers refuse the unknown root. Use a reader/writer that understands `operations` after the first command, and retain the accepted file and receipt history across any rollback. No automatic conversion of earlier databases is required.
 
+The low-level graph engine supports the same `operations` index on an exclusively opened directory journal. The caller supplies the operation key and request fingerprint for its own database authority. The engine checks the active journal and directory lock identities before lookup. The file-scoped `Database` command API continues to use the native file's embedded database identity.
+
 ## Native RedCore retention compatibility
 
 The journal frame format and native file header are independent of the RedCore state version. Standalone RedCore writes version 5 for newly created databases and reads versions 1 through 5. An existing version 7 database keeps its format on subsequent commits. Its fixed 104-byte descriptor replaces the inline mutation log after the optional logical history root. Version 6 remains reserved for the browser page-manifest format.
