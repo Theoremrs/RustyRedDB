@@ -39,7 +39,10 @@ fn v7_fixture(
     let before = RootCatalog::from_bytes(&store.get(store.read_root()?.unwrap())?.unwrap())?;
     let state = store.get(before.get(ROOT_NAME_REDCORE).unwrap())?.unwrap();
     assert_eq!(&state[..2], &[7, 5]);
-    let mut log = graph.mutation_log.clone();
+    let RetainedMutationLog::Inline(inline_log) = &graph.mutation_log else {
+        panic!("fresh native file must use v5");
+    };
+    let mut log = inline_log.clone();
     let inline = log.encode_tail()?;
     assert!(state.ends_with(&inline));
 
@@ -150,7 +153,18 @@ fn v7_native_retention_reopens_and_survives_compaction() -> GraphStoreResult<()>
     assert_eq!(expected_changes.len(), 1);
     let assert_read = |file: &RustyRed| {
         let graph = RedCoreGraphStore::open_native_file(file, RedCoreOptions::default())?;
-        assert_eq!(graph.mutation_log, log);
+        let RetainedMutationLog::Paged(retention) = &graph.mutation_log else {
+            panic!("v7 mount must recover its paged log");
+        };
+        assert!(retention.entries.iter().eq(&log.entries));
+        let before_partial_transaction = SyncCursor {
+            root: graph.sync_cursor().root,
+            txn_id: cursor.txn_id - 1,
+        };
+        assert!(matches!(
+            graph.changes_since(&before_partial_transaction)?,
+            ChangesSince::Truncated { .. }
+        ));
         assert!(graph.get_node("synthetic:033")?.is_some());
         assert!(matches!(
             graph.changes_since(&cursor)?,
@@ -167,16 +181,7 @@ fn v7_native_retention_reopens_and_survives_compaction() -> GraphStoreResult<()>
     assert_eq!(std::fs::read(&path).unwrap(), before);
 
     let file = RustyRed::open(&path, &DeviceId::new("test"))?;
-    let mut graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default())?;
-    let result = graph.upsert_node(NodeRecord::new(
-        "synthetic:unaccepted",
-        ["Example"],
-        serde_json::json!({}),
-    ));
-    assert_eq!(
-        result.unwrap_err().code,
-        "redcore_v7_graph_write_unsupported"
-    );
+    let graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default())?;
     assert_eq!(file.store().read_root()?, Some(catalog));
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let limited = compact_committed_reachable_with_limits(
@@ -207,7 +212,10 @@ fn v7_native_empty_retention_preserves_the_graph() -> GraphStoreResult<()> {
     assert_eq!(addresses.len(), 1);
     let file = RustyRed::open(&path, &DeviceId::new("test"))?;
     let graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default())?;
-    assert_eq!(graph.mutation_log, log);
+    let RetainedMutationLog::Paged(retention) = &graph.mutation_log else {
+        panic!("v7 mount must recover its paged log");
+    };
+    assert!(retention.entries.iter().eq(&log.entries));
     assert!(matches!(
         graph.changes_since(&cursor)?,
         ChangesSince::Truncated { .. }
@@ -219,7 +227,10 @@ fn v7_native_empty_retention_preserves_the_graph() -> GraphStoreResult<()> {
 
     let file = RustyRed::open_read_only(path)?;
     let graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default())?;
-    assert_eq!(graph.mutation_log, log);
+    let RetainedMutationLog::Paged(retention) = &graph.mutation_log else {
+        panic!("v7 mount must recover its paged log");
+    };
+    assert!(retention.entries.iter().eq(&log.entries));
     assert!(graph.get_node("synthetic:033")?.is_some());
     Ok(())
 }
@@ -264,5 +275,62 @@ fn v7_native_retention_refuses_bad_pages_and_reserved_v6_without_rewriting() -> 
         assert_eq!(file.store().read_root()?, Some(catalog));
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
+    Ok(())
+}
+
+#[test]
+fn v7_native_append_reuses_old_pages_and_reopens() -> GraphStoreResult<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("append-retention.RR");
+    let (_, _, _, mut old_pages) = v7_fixture(&path, FixtureLayout::V7)?;
+    old_pages.pop(); // The previous index root is allowed to change.
+
+    let file = RustyRed::open(&path, &DeviceId::new("test"))?;
+    let mut graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default())?;
+    let before = graph.sync_cursor();
+    #[cfg(feature = "test-fault-injection")]
+    {
+        let root_before = file.store().read_root()?;
+        file.store().inject_root_append_failure_for_test(0, false);
+        assert_eq!(
+            graph
+                .upsert_node(NodeRecord::new(
+                    "failed-append",
+                    ["Example"],
+                    serde_json::json!({})
+                ))
+                .unwrap_err()
+                .code,
+            "chunk_store_injected_append_failure"
+        );
+        assert_eq!(file.store().read_root()?, root_before);
+        assert_eq!(graph.sync_cursor(), before);
+        assert!(
+            matches!(graph.changes_since(&before)?, ChangesSince::Changes { entries, .. } if entries.is_empty())
+        );
+    }
+
+    graph.upsert_node(NodeRecord::new(
+        "synthetic:034",
+        ["Example"],
+        serde_json::json!({}),
+    ))?;
+    let after = graph.sync_cursor();
+    let store = file.store();
+    let catalog = RootCatalog::from_bytes(&store.get(store.read_root()?.unwrap())?.unwrap())?;
+    let state = store.get(catalog.get(ROOT_NAME_REDCORE).unwrap())?.unwrap();
+    assert_eq!(&state[..2], &[7, 7]);
+    let walk = compact_committed_reachable(store.as_ref(), &CoreReachabilityCodec)?;
+    for page in old_pages {
+        assert!(walk.reachability.reachable.contains(&page));
+    }
+    drop(graph);
+    drop(file);
+
+    let file = RustyRed::open_read_only(path)?;
+    let graph = RedCoreGraphStore::open_native_file(&file, RedCoreOptions::default())?;
+    assert!(
+        matches!(graph.changes_since(&before)?, ChangesSince::Changes { cursor, entries } if cursor == after && entries.len() == 1 && entries[0].id == "synthetic:034")
+    );
     Ok(())
 }

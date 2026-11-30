@@ -70,28 +70,7 @@ impl MutationLog {
 
     #[must_use]
     pub fn parent_map(&self, head: Hash) -> HashMap<Hash, Hash> {
-        let mut parents = HashMap::new();
-        let mut previous: Option<Hash> = None;
-        for entry in &self.entries {
-            let root = Hash::from_bytes(entry.root);
-            if let Some(parent) = previous {
-                if parent != root {
-                    parents.insert(root, parent);
-                }
-            } else {
-                let base = Hash::from_bytes(self.log_base_root);
-                if base != root {
-                    parents.insert(root, base);
-                }
-            }
-            previous = Some(root);
-        }
-        if let Some(last) = previous {
-            if last != head {
-                parents.insert(head, last);
-            }
-        }
-        parents
+        parent_map(&self.entries, self.log_base_root, head)
     }
 
     pub fn encode_tail(&self) -> GraphStoreResult<Vec<u8>> {
@@ -166,6 +145,35 @@ impl MutationLog {
     }
 }
 
+pub(crate) fn parent_map<'a>(
+    entries: impl IntoIterator<Item = &'a MutationLogEntry>,
+    base_root: [u8; 32],
+    head: Hash,
+) -> HashMap<Hash, Hash> {
+    let mut parents = HashMap::new();
+    let mut previous: Option<Hash> = None;
+    for entry in entries {
+        let root = Hash::from_bytes(entry.root);
+        if let Some(parent) = previous {
+            if parent != root {
+                parents.insert(root, parent);
+            }
+        } else {
+            let base = Hash::from_bytes(base_root);
+            if base != root {
+                parents.insert(root, base);
+            }
+        }
+        previous = Some(root);
+    }
+    if let Some(last) = previous {
+        if last != head {
+            parents.insert(head, last);
+        }
+    }
+    parents
+}
+
 #[must_use]
 pub fn genesis_sync_root() -> Hash {
     Hash::of(GENESIS_SYNC_ROOT_PREIMAGE)
@@ -217,6 +225,15 @@ pub fn changes_since(
     current: SyncCursor,
     since: &SyncCursor,
 ) -> ChangesSince {
+    changes_since_entries(&log.entries, parents, current, since)
+}
+
+pub(crate) fn changes_since_entries<'a>(
+    log: impl IntoIterator<Item = &'a MutationLogEntry>,
+    parents: &HashMap<Hash, Hash>,
+    current: SyncCursor,
+    since: &SyncCursor,
+) -> ChangesSince {
     if since.root == current.root && since.txn_id == current.txn_id {
         return ChangesSince::Changes {
             cursor: current,
@@ -228,7 +245,8 @@ pub fn changes_since(
     if !is_sync_ancestor(parents, since_root, head) {
         return ChangesSince::Truncated { cursor: current };
     }
-    if log.entries.is_empty() {
+    let mut entries = log.into_iter().peekable();
+    let Some(first) = entries.peek() else {
         if since.txn_id < current.txn_id {
             return ChangesSince::Truncated { cursor: current };
         }
@@ -236,14 +254,11 @@ pub fn changes_since(
             cursor: current,
             entries: Vec::new(),
         };
-    }
-    let first_retained = log.entries[0].txn_id;
-    if first_retained > since.txn_id.saturating_add(1) {
+    };
+    if first.txn_id > since.txn_id.saturating_add(1) {
         return ChangesSince::Truncated { cursor: current };
     }
-    let mut entries: Vec<MutationLogEntry> = log
-        .entries
-        .iter()
+    let mut entries: Vec<MutationLogEntry> = entries
         .filter(|entry| entry.txn_id > since.txn_id)
         .cloned()
         .collect();

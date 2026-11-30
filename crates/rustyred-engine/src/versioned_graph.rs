@@ -4380,6 +4380,79 @@ fn collect_reachable_staged_delta(
     Ok(())
 }
 
+/// Remove an ordered prefix from a physical index. The cut rewrites the
+/// boundary spine while preserving all fully retained child descriptors.
+pub(crate) fn drop_tree_prefix(
+    store: &dyn ChunkStore,
+    tree: &GraphProllyTree,
+    first_key: &str,
+) -> GraphStoreResult<GraphProllyTree> {
+    let mut reader = ProllyReader::new(store);
+    let root = reader.read(tree.root)?;
+    validate_declared_tree_count(tree, &root)?;
+    let original = GraphTreeChild {
+        hash: tree.root,
+        first_key: root.first_key().to_owned(),
+        last_key: root.last_key().to_owned(),
+        entries_total: tree.entries_total,
+    };
+    let cut = drop_tree_prefix_at(store, &mut reader, original, first_key, 0)?;
+    let Some(cut) = cut else {
+        return build_prolly_tree_from_entries(store, Vec::new());
+    };
+    Ok(GraphProllyTree {
+        root: collapse_unary_root(store, cut.hash)?,
+        entries_total: cut.entries_total,
+    })
+}
+
+fn drop_tree_prefix_at(
+    store: &dyn ChunkStore,
+    reader: &mut ProllyReader<'_, dyn ChunkStore + '_>,
+    child: GraphTreeChild,
+    first_key: &str,
+    depth: usize,
+) -> GraphStoreResult<Option<GraphTreeChild>> {
+    if child.last_key.as_str() < first_key {
+        return Ok(None);
+    }
+    if child.first_key.as_str() >= first_key {
+        return Ok(Some(child));
+    }
+    if depth > MAX_REPOSITORY_TREE_DEPTH {
+        return Err(GraphStoreError::new(
+            "graph_repository_depth_exceeded",
+            "physical prefix cut exceeds the Prolly depth limit",
+        ));
+    }
+    let node = reader.read(child.hash)?;
+    let next = match node.as_ref() {
+        StoredProllyNode::Leaf(entries) => {
+            let start = entries.partition_point(|entry| entry.key.as_str() < first_key);
+            make_leaf_node(entries[start..].to_vec())?
+        }
+        StoredProllyNode::Parent(children) => {
+            let start = children.partition_point(|child| child.last_key.as_str() < first_key);
+            let mut retained = children[start..].to_vec();
+            if let Some(boundary) = retained.first_mut() {
+                let retained_boundary =
+                    drop_tree_prefix_at(store, reader, boundary.clone(), first_key, depth + 1)?
+                        .ok_or_else(|| {
+                            GraphStoreError::new(
+                            "graph_tree_child_descriptor_mismatch",
+                            "index child declared the cut boundary but contained no retained key",
+                        )
+                        })?;
+                *boundary = retained_boundary;
+            }
+            // Persisted node bytes carry child descriptors, not level.
+            make_parent_node(1, retained)?
+        }
+    };
+    persist_tree_nodes_untracked(store, std::slice::from_ref(&next))?;
+    child_descriptor(&next).map(Some)
+}
+
 /// Apply upserts by fetching only their leaf windows and root spines. Every
 /// unchanged subtree is reused by the address already present in its parent
 /// descriptor; its chunk is never fetched or cloned.
@@ -6431,11 +6504,12 @@ pub(crate) fn collect_tree_entries_bounded(
     tree: &GraphProllyTree,
     byte_limit: usize,
     validate_node: fn(&StoredProllyNode) -> GraphStoreResult<()>,
-) -> GraphStoreResult<Vec<GraphTreeEntry>> {
+) -> GraphStoreResult<(Vec<GraphTreeEntry>, usize)> {
     let mut reader = ProllyReader::new(store);
     reader.byte_limit = Some(byte_limit);
     reader.validate_node = Some(validate_node);
-    collect_tree_entries_with_reader(&mut reader, tree)
+    let entries = collect_tree_entries_with_reader(&mut reader, tree)?;
+    Ok((entries, reader.metrics().bytes_fetched))
 }
 
 fn collect_tree_entries_with_reader(

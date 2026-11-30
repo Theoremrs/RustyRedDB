@@ -36,7 +36,7 @@ use crate::hooks::{
 };
 use crate::journal::{JournalChunkStore, JournalCommitPolicy, JournalGraphWriterClaim};
 use crate::mutation_log::{self, genesis_sync_root, MutationLog};
-use crate::mutation_log_pages::MutationLogPages;
+use crate::mutation_log_pages::{MutationLogPages, PagedMutationAppend, PagedMutationLog};
 use crate::object_store::{safe_filename, DiskObjectStore, StagedRawPayload, UnifiedChunkStore};
 use crate::ordered::{OrderedDesignation, OrderedIndex};
 use crate::recovery_profile::RecoveryProfile;
@@ -464,11 +464,38 @@ enum JournalMutationLog {
     Paged(MutationLogPages),
 }
 
-fn paged_graph_write_unsupported() -> GraphStoreError {
-    GraphStoreError::new(
-        "redcore_v7_graph_write_unsupported",
-        "this reader can reopen and compact a paged v7 mutation log, but graph commits require a v7 writer",
-    )
+#[derive(Debug)]
+enum RetainedMutationLog {
+    Inline(MutationLog),
+    Paged(PagedMutationLog),
+}
+
+enum StagedMutationLog {
+    Inline(MutationLog),
+    Paged(PagedMutationAppend),
+}
+
+impl StagedMutationLog {
+    fn journal_state(&self) -> JournalMutationLog {
+        match self {
+            Self::Inline(log) => JournalMutationLog::Inline(log.clone()),
+            Self::Paged(update) => JournalMutationLog::Paged(update.pages.clone()),
+        }
+    }
+
+    fn install(self, active: &mut RetainedMutationLog) {
+        match self {
+            Self::Inline(log) => *active = RetainedMutationLog::Inline(log),
+            Self::Paged(update) => {
+                // The stage borrows the current paged owner. The writer does
+                // not replace the owner while publishing its catalog update.
+                let RetainedMutationLog::Paged(log) = active else {
+                    unreachable!("staged v7 mutation log must have a paged owner");
+                };
+                log.install(update);
+            }
+        }
+    }
 }
 
 impl RedCoreJournalState {
@@ -494,7 +521,10 @@ impl RedCoreJournalState {
 
         let mut output = Vec::new();
         output.push(REDCORE_JOURNAL_STATE_DOMAIN);
-        output.push(REDCORE_JOURNAL_STATE_VERSION);
+        output.push(match &self.mutation_log {
+            JournalMutationLog::Inline(_) => REDCORE_JOURNAL_STATE_VERSION,
+            JournalMutationLog::Paged(_) => PAGED_MUTATION_LOG_REDCORE_JOURNAL_STATE_VERSION,
+        });
         output.extend_from_slice(&self.txn_id.to_le_bytes());
         output.extend_from_slice(&self.graph_version.to_le_bytes());
         output.extend_from_slice(&self.pack_graph_version.to_le_bytes());
@@ -551,10 +581,10 @@ impl RedCoreJournalState {
         if let Some(history_root) = self.history_root {
             output.extend_from_slice(history_root.as_bytes());
         }
-        let JournalMutationLog::Inline(log) = &self.mutation_log else {
-            return Err(paged_graph_write_unsupported());
-        };
-        output.extend_from_slice(&log.encode_tail()?);
+        match &self.mutation_log {
+            JournalMutationLog::Inline(log) => output.extend_from_slice(&log.encode_tail()?),
+            JournalMutationLog::Paged(pages) => output.extend_from_slice(&pages.encode()),
+        }
         Ok(output)
     }
 
@@ -1386,9 +1416,7 @@ pub struct RedCoreGraphStore {
     // here after durable publication so the embedder can refresh incrementally.
     recorded_committed_mutations: Option<Vec<GraphMutation>>,
     recorded_redcore_mutations: Option<Vec<RecordedRedCoreMutation>>,
-    mutation_log: MutationLog,
-    // A v5 publication would drop the recovered v7 retention format.
-    paged_mutation_log: bool,
+    mutation_log: RetainedMutationLog,
     sync_root: Hash,
     sync_parent_by_root: HashMap<Hash, Hash>,
     #[cfg(test)]
@@ -1694,8 +1722,7 @@ impl RedCoreGraphStore {
             fulltext: FullTextStore::default(),
             recorded_committed_mutations: None,
             recorded_redcore_mutations: None,
-            mutation_log: MutationLog::genesis(),
-            paged_mutation_log: false,
+            mutation_log: RetainedMutationLog::Inline(MutationLog::genesis()),
             sync_root: genesis_sync_root(),
             sync_parent_by_root: HashMap::new(),
             #[cfg(test)]
@@ -2369,7 +2396,7 @@ impl RedCoreGraphStore {
     /// reads it back instead. Does nothing when the committed index was
     /// current.
     pub fn publish_rebuilt_fulltext(&mut self) -> GraphStoreResult<()> {
-        if !self.paged_mutation_log && self.fulltext.unpublished() {
+        if self.fulltext.unpublished() {
             self.publish_fulltext()?;
         }
         Ok(())
@@ -2543,12 +2570,24 @@ impl RedCoreGraphStore {
 
     pub fn changes_since(&self, since: &SyncCursor) -> GraphStoreResult<ChangesSince> {
         self.ensure_graph_mirror_usable()?;
-        Ok(mutation_log::changes_since(
-            &self.mutation_log,
-            &self.sync_parent_by_root,
-            self.sync_cursor(),
-            since,
-        ))
+        let cursor = self.sync_cursor();
+        let parents = &self.sync_parent_by_root;
+        Ok(match &self.mutation_log {
+            RetainedMutationLog::Inline(log) => {
+                mutation_log::changes_since(log, parents, cursor, since)
+            }
+            RetainedMutationLog::Paged(log) => {
+                if log
+                    .entries
+                    .front()
+                    .is_some_and(|first| first.sequence != 0 && first.txn_id > since.txn_id)
+                {
+                    ChangesSince::Truncated { cursor }
+                } else {
+                    mutation_log::changes_since_entries(&log.entries, parents, cursor, since)
+                }
+            }
+        })
     }
 
     #[cfg(test)]
@@ -2566,14 +2605,15 @@ impl RedCoreGraphStore {
 
     #[cfg(test)]
     pub fn drop_log_before_txn_for_test(&mut self, txn_id: u64) {
-        self.mutation_log
-            .entries
-            .retain(|entry| entry.txn_id >= txn_id);
-        if let Some(first) = self.mutation_log.entries.first() {
-            self.mutation_log.log_base_txn_id = first.txn_id;
-            self.mutation_log.log_base_root = first.root;
+        let RetainedMutationLog::Inline(log) = &mut self.mutation_log else {
+            unreachable!("inline test helper cannot mutate a paged log");
+        };
+        log.entries.retain(|entry| entry.txn_id >= txn_id);
+        if let Some(first) = log.entries.first() {
+            log.log_base_txn_id = first.txn_id;
+            log.log_base_root = first.root;
         } else {
-            self.mutation_log.log_base_txn_id = txn_id;
+            log.log_base_txn_id = txn_id;
         }
     }
 
@@ -2601,20 +2641,36 @@ impl RedCoreGraphStore {
             .collect()
     }
 
-    fn preview_mutation_log(
+    fn stage_mutation_log(
         &self,
+        store: &dyn ChunkStore,
         pending: &[PendingHookEvent],
         txn_id: u64,
         root: Hash,
-    ) -> MutationLog {
-        if !self.keep_history {
-            return MutationLog::empty_after(root, txn_id);
+    ) -> GraphStoreResult<StagedMutationLog> {
+        match &self.mutation_log {
+            RetainedMutationLog::Inline(log) => {
+                if !self.keep_history {
+                    return Ok(StagedMutationLog::Inline(MutationLog::empty_after(
+                        root, txn_id,
+                    )));
+                }
+                let mut preview = log.clone();
+                if !pending.is_empty() && !preview.contains_txn(txn_id) {
+                    preview.append_entries(self.log_entries_from_pending(pending, txn_id, root));
+                }
+                Ok(StagedMutationLog::Inline(preview))
+            }
+            RetainedMutationLog::Paged(log) => {
+                let entries = if self.keep_history {
+                    self.log_entries_from_pending(pending, txn_id, root)
+                } else {
+                    Vec::new()
+                };
+                log.stage_append(store, entries, root, txn_id, self.keep_history)
+                    .map(StagedMutationLog::Paged)
+            }
         }
-        let mut preview = self.mutation_log.clone();
-        if !pending.is_empty() && !preview.contains_txn(txn_id) {
-            preview.append_entries(self.log_entries_from_pending(pending, txn_id, root));
-        }
-        preview
     }
 
     fn note_sync_root(&mut self, root: Hash) {
@@ -2630,11 +2686,17 @@ impl RedCoreGraphStore {
             .as_ref()
             .map(|pack| pack.tree.root)
             .unwrap_or_else(|| mutation_log::memory_sync_root(self.sync_root, txn_id));
-        if !self.keep_history {
-            self.mutation_log = MutationLog::empty_after(root, txn_id);
-        } else if !self.mutation_log.contains_txn(txn_id) {
-            let entries = self.log_entries_from_pending(pending, txn_id, root);
-            self.mutation_log.append_entries(entries);
+        // Durable v7 publication already installed the staged retention delta.
+        if let RetainedMutationLog::Inline(log) = &self.mutation_log {
+            if !self.keep_history {
+                self.mutation_log =
+                    RetainedMutationLog::Inline(MutationLog::empty_after(root, txn_id));
+            } else if !log.contains_txn(txn_id) {
+                let entries = self.log_entries_from_pending(pending, txn_id, root);
+                if let RetainedMutationLog::Inline(log) = &mut self.mutation_log {
+                    log.append_entries(entries);
+                }
+            }
         }
         self.note_sync_root(root);
     }
@@ -2955,7 +3017,6 @@ impl RedCoreGraphStore {
                 "accepted native graph state advanced outside this writer. Reopen before making further changes",
             ));
         }
-        self.ensure_graph_state_writable()?;
         if result.len() > MAX_OPERATION_RESULT_BYTES {
             return Err(command_receipt::result_too_large());
         }
@@ -3019,14 +3080,6 @@ impl RedCoreGraphStore {
                 "redcore_operation_reopen_required",
                 format!("an accepted command could not update the graph mirror ({error}). Reopen to recover current graph state"),
             ));
-        }
-        Ok(())
-    }
-
-    fn ensure_graph_state_writable(&self) -> GraphStoreResult<()> {
-        self.ensure_graph_mirror_usable()?;
-        if self.paged_mutation_log {
-            return Err(paged_graph_write_unsupported());
         }
         Ok(())
     }
@@ -3155,7 +3208,6 @@ impl RedCoreGraphStore {
         allow_incremental: bool,
         metadata: Option<&GraphCommitMetadata>,
     ) -> GraphStoreResult<GraphTransaction> {
-        self.ensure_graph_state_writable()?;
         let prepared = self.prepare_batch(batch)?;
         self.commit_prepared_batch_internal(
             prepared,
@@ -3174,7 +3226,7 @@ impl RedCoreGraphStore {
         metadata: Option<&GraphCommitMetadata>,
         mut operation: Option<&mut OperationPublication>,
     ) -> GraphStoreResult<GraphTransaction> {
-        self.ensure_graph_state_writable()?;
+        self.ensure_graph_mirror_usable()?;
         let current = self.sync_cursor();
         if !Arc::ptr_eq(&prepared.writer, &self.preparation_identity) {
             return Err(GraphStoreError::new(
@@ -4421,7 +4473,6 @@ impl RedCoreGraphStore {
         {
             return Ok(());
         }
-        self.ensure_graph_state_writable()?;
         let designation = VectorDesignation {
             label: label.to_string(),
             property: property_name.to_string(),
@@ -4572,7 +4623,6 @@ impl RedCoreGraphStore {
         {
             return Ok(());
         }
-        self.ensure_graph_state_writable()?;
         let designation = OrderedDesignation {
             label: label.to_string(),
             property: property_name.to_string(),
@@ -4613,7 +4663,6 @@ impl RedCoreGraphStore {
         if self.store.ordered_indexes.contains_key(&key) {
             return Ok(());
         }
-        self.ensure_graph_state_writable()?;
         let designation = OrderedDesignation {
             label: key.0,
             property: key.1,
@@ -4661,7 +4710,6 @@ impl RedCoreGraphStore {
         {
             return Ok(());
         }
-        self.ensure_graph_state_writable()?;
         let designation = OrderedDesignation {
             label: label.to_string(),
             property: property_name.to_string(),
@@ -4871,12 +4919,10 @@ impl RedCoreGraphStore {
         }
 
         let mutation_log = match state.mutation_log {
-            JournalMutationLog::Inline(log) => log,
-            JournalMutationLog::Paged(pages) => {
-                let log = pages.load(backend.as_chunk_store())?;
-                self.paged_mutation_log = true;
-                log
-            }
+            JournalMutationLog::Inline(log) => RetainedMutationLog::Inline(log),
+            JournalMutationLog::Paged(pages) => RetainedMutationLog::Paged(
+                PagedMutationLog::recover(pages, backend.as_chunk_store())?,
+            ),
         };
         let hydrated = hydrate_in_memory_graph_from_payload_index_profiled(
             backend.as_chunk_store(),
@@ -4998,7 +5044,12 @@ impl RedCoreGraphStore {
         self.snapshot_txn_id = state.txn_id;
         self.sync_root = state.logical_tree.root;
         self.mutation_log = mutation_log;
-        self.sync_parent_by_root = self.mutation_log.parent_map(self.sync_root);
+        self.sync_parent_by_root = match &self.mutation_log {
+            RetainedMutationLog::Inline(log) => log.parent_map(self.sync_root),
+            RetainedMutationLog::Paged(log) => {
+                mutation_log::parent_map(&log.entries, log.base_root(), self.sync_root)
+            }
+        };
         self.recovered_frames = 1;
         self.aof_size_bytes = self.durable_log_len()?;
         self.move_legacy_redcore_artifacts_to_backup()?;
@@ -5260,6 +5311,12 @@ impl RedCoreGraphStore {
             &publication,
             self.store.historical_node_ids.iter().map(String::as_str),
         )?;
+        let RetainedMutationLog::Inline(log) = &self.mutation_log else {
+            return Err(GraphStoreError::new(
+                "redcore_mutation_log_tree_invalid",
+                "legacy bootstrap cannot replace an existing paged mutation log",
+            ));
+        };
         let state = RedCoreJournalState {
             txn_id,
             graph_version,
@@ -5274,7 +5331,7 @@ impl RedCoreGraphStore {
             historical_node_history_complete: self.store.historical_node_history_complete,
             vector_designations: self.store.vector_designations(),
             ordered_designations: self.store.ordered_designations(),
-            mutation_log: JournalMutationLog::Inline(self.mutation_log.clone()),
+            mutation_log: JournalMutationLog::Inline(log.clone()),
             history_root: None,
         };
         let state_bytes = state.to_bytes()?;
@@ -5573,7 +5630,7 @@ impl RedCoreGraphStore {
             operation,
         }: JournalCommitOptions<'_>,
     ) -> GraphStoreResult<()> {
-        self.ensure_graph_state_writable()?;
+        self.ensure_graph_mirror_usable()?;
         let backend = self.chunk_store.get();
         let metadata = metadata.cloned().unwrap_or_else(|| GraphCommitMetadata {
             author: "rustyred".into(),
@@ -5813,7 +5870,8 @@ impl RedCoreGraphStore {
             })
         };
 
-        let preview = self.preview_mutation_log(pending_events, txn_id, next_pack.tree.root);
+        let staged_log =
+            self.stage_mutation_log(&publication, pending_events, txn_id, next_pack.tree.root)?;
         let state = RedCoreJournalState {
             txn_id,
             graph_version,
@@ -5828,7 +5886,7 @@ impl RedCoreGraphStore {
             historical_node_history_complete,
             vector_designations: designation_store.vector_designations(),
             ordered_designations: designation_store.ordered_designations(),
-            mutation_log: JournalMutationLog::Inline(preview.clone()),
+            mutation_log: staged_log.journal_state(),
             history_root: next_history_root,
         };
         let state_bytes = state.to_bytes()?;
@@ -5913,7 +5971,7 @@ impl RedCoreGraphStore {
 
         self.durable_nodes_total = next_pack.manifest.nodes_total;
         self.durable_edges_total = next_pack.manifest.edges_total;
-        self.mutation_log = preview;
+        staged_log.install(&mut self.mutation_log);
         self.note_sync_root(next_pack.tree.root);
         self.current_pack = Some(next_pack);
         self.catalog_graph_state = Some(state_address);
@@ -6123,8 +6181,7 @@ impl RedCoreGraphStore {
             fulltext: FullTextStore::default(),
             recorded_committed_mutations: None,
             recorded_redcore_mutations: None,
-            mutation_log: MutationLog::genesis(),
-            paged_mutation_log: false,
+            mutation_log: RetainedMutationLog::Inline(MutationLog::genesis()),
             sync_root: genesis_sync_root(),
             sync_parent_by_root: HashMap::new(),
             #[cfg(test)]
@@ -6164,7 +6221,7 @@ impl RedCoreGraphStore {
         let recovery_started = Instant::now();
         engine.recover()?;
         engine.recover_fulltext()?;
-        if migrate_legacy_vectors && !engine.paged_mutation_log {
+        if migrate_legacy_vectors && matches!(engine.mutation_log, RetainedMutationLog::Inline(_)) {
             engine.migrate_legacy_vector_arrays()?;
         }
         engine.recovery_duration_ms =
@@ -8054,7 +8111,10 @@ impl RedCoreGraphStore {
         // v5 inserts its optional root immediately before the unchanged
         // mutation-log tail; removing that one byte restores v4.
         let JournalMutationLog::Inline(log) = &state.mutation_log else {
-            return Err(paged_graph_write_unsupported());
+            return Err(GraphStoreError::new(
+                "redcore_mutation_log_tree_invalid",
+                "v4 fixture requires inline v5 source state",
+            ));
         };
         let offset = legacy.len() - log.encode_tail()?.len() - 1;
         assert_eq!(legacy.remove(offset), 0);
