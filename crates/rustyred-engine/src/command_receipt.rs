@@ -10,11 +10,11 @@ use crate::versioned_graph::{
     StoredProllyNode,
 };
 
-// Immutable receipt v1 encodes the domain/version, operation key, request
-// digest, logical commit ID, big-endian transaction and result length, and
-// exact result bytes.
-const DOMAIN: &[u8] = b"rustyred.operation\0\x01";
-const FIXED_BYTES: usize = DOMAIN.len() + 32 * 3 + 8 + 4;
+const DOMAIN_V1: &[u8] = b"rustyred.operation\0\x01";
+const DOMAIN_V2: &[u8] = b"rustyred.operation\0\x02";
+const FIXED_BYTES_V1: usize = DOMAIN_V1.len() + 32 * 3 + 8 + 4;
+const POSITION_BYTES: usize = 32 + 8 + 8;
+const MAX_RECEIPT_BYTES: usize = FIXED_BYTES_V1 + POSITION_BYTES + MAX_OPERATION_RESULT_BYTES;
 
 /// Aggregate decoded tree bytes read along one operation lookup path. This
 /// also caps each individual operation-index chunk decoded during compaction.
@@ -36,6 +36,22 @@ pub struct StoredOperation {
     pub maintenance_failure: Option<GraphStoreError>,
 }
 
+/// The original graph position and write count captured with an accepted command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OperationPosition {
+    pub sync_root: [u8; 32],
+    pub graph_version: u64,
+    pub writes: u64,
+}
+
+/// The durable receipt returned by the prepared command entry points.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredPreparedOperation {
+    pub operation: StoredOperation,
+    /// Version 1 receipts predate this position and return `None` on replay.
+    pub position: Option<OperationPosition>,
+}
+
 /// Proposal and its receipt slot. The publication path fills the latter only
 /// after the journal acknowledges its catalog barrier.
 pub(crate) struct OperationPublication {
@@ -44,26 +60,44 @@ pub(crate) struct OperationPublication {
     pub result: Vec<u8>,
     pub prior_index: Option<GraphProllyTree>,
     pub prior_catalog: Option<Hash>,
-    pub accepted: Option<StoredOperation>,
+    pub writes: Option<usize>,
+    pub accepted: Option<StoredPreparedOperation>,
 }
 
 impl OperationPublication {
+    pub fn record_writes(&mut self, count: usize) {
+        if let Some(writes) = self.writes.as_mut() {
+            *writes = count;
+        }
+    }
+
     pub fn stage(
         &self,
         store: &dyn ChunkStore,
         commit_id: Hash,
         txn_id: u64,
+        position: Option<OperationPosition>,
     ) -> GraphStoreResult<Hash> {
         if self.result.len() > MAX_OPERATION_RESULT_BYTES {
             return Err(result_too_large());
         }
         let length = u32::try_from(self.result.len()).map_err(|_| result_too_large())?;
-        let mut bytes = Vec::with_capacity(FIXED_BYTES + self.result.len());
-        bytes.extend_from_slice(DOMAIN);
+        let fixed_bytes = FIXED_BYTES_V1 + position.map_or(0, |_| POSITION_BYTES);
+        let mut bytes = Vec::with_capacity(fixed_bytes + self.result.len());
+        bytes.extend_from_slice(if position.is_some() {
+            DOMAIN_V2
+        } else {
+            DOMAIN_V1
+        });
         bytes.extend_from_slice(self.key.as_bytes());
         bytes.extend_from_slice(self.request_digest.as_bytes());
         bytes.extend_from_slice(commit_id.as_bytes());
         bytes.extend_from_slice(&txn_id.to_be_bytes());
+        if let Some(position) = position {
+            bytes.extend_from_slice(&position.sync_root);
+            bytes.extend_from_slice(&position.graph_version.to_be_bytes());
+            bytes.extend_from_slice(&position.writes.to_be_bytes());
+        }
         bytes.extend_from_slice(&length.to_be_bytes());
         bytes.extend_from_slice(&self.result);
         let address = Hash::of(&bytes);
@@ -91,14 +125,23 @@ impl OperationPublication {
         Ok(tree.root)
     }
 
-    pub fn accept(&mut self, commit_id: Hash, txn_id: u64) -> &mut StoredOperation {
-        self.accepted.insert(StoredOperation {
-            request_digest: self.request_digest,
-            result: std::mem::take(&mut self.result),
-            commit_id,
-            txn_id,
-            maintenance_failure: None,
-        })
+    pub fn accept(
+        &mut self,
+        commit_id: Hash,
+        txn_id: u64,
+        position: Option<OperationPosition>,
+    ) -> &mut StoredOperation {
+        let receipt = self.accepted.insert(StoredPreparedOperation {
+            operation: StoredOperation {
+                request_digest: self.request_digest,
+                result: std::mem::take(&mut self.result),
+                commit_id,
+                txn_id,
+                maintenance_failure: None,
+            },
+            position,
+        });
+        &mut receipt.operation
     }
 }
 
@@ -158,7 +201,7 @@ pub(crate) fn load_operation_bytes(
     address: Hash,
 ) -> GraphStoreResult<Arc<[u8]>> {
     store
-        .get_bounded(address, FIXED_BYTES + MAX_OPERATION_RESULT_BYTES)?
+        .get_bounded(address, MAX_RECEIPT_BYTES)?
         .ok_or_else(|| integrity_error(format!("operation receipt {address} is missing")))
 }
 
@@ -166,7 +209,7 @@ pub(crate) fn lookup_operation(
     store: &dyn ChunkStore,
     root: Hash,
     key: Hash,
-) -> GraphStoreResult<(GraphProllyTree, Option<StoredOperation>)> {
+) -> GraphStoreResult<(GraphProllyTree, Option<StoredPreparedOperation>)> {
     let (index, entry) = graph_tree_entry_from_root_with_limit(
         store,
         root,
@@ -179,12 +222,15 @@ pub(crate) fn lookup_operation(
     };
     let bytes = load_operation_bytes(store, entry.object_hash)?;
     let stored = decode_operation(entry.object_hash, &bytes, key)?;
-    let receipt = StoredOperation {
-        request_digest: stored.request_digest,
-        result: stored.result.to_vec(),
-        commit_id: stored.commit_id,
-        txn_id: stored.txn_id,
-        maintenance_failure: None,
+    let receipt = StoredPreparedOperation {
+        operation: StoredOperation {
+            request_digest: stored.request_digest,
+            result: stored.result.to_vec(),
+            commit_id: stored.commit_id,
+            txn_id: stored.txn_id,
+            maintenance_failure: None,
+        },
+        position: stored.position,
     };
     Ok((index, Some(receipt)))
 }
@@ -198,6 +244,7 @@ struct DecodedOperation<'a> {
     commit_id: Hash,
     txn_id: u64,
     result: &'a [u8],
+    position: Option<OperationPosition>,
 }
 
 fn decode_operation(
@@ -205,12 +252,16 @@ fn decode_operation(
     bytes: &[u8],
     expected_key: Hash,
 ) -> GraphStoreResult<DecodedOperation<'_>> {
-    if bytes.len() > FIXED_BYTES + MAX_OPERATION_RESULT_BYTES || Hash::of(bytes) != address {
+    if bytes.len() > MAX_RECEIPT_BYTES || Hash::of(bytes) != address {
         return Err(integrity_error(format!(
             "invalid operation receipt at {address}"
         )));
     }
-    let Some(bytes) = bytes.strip_prefix(DOMAIN) else {
+    let (bytes, has_position) = if let Some(bytes) = bytes.strip_prefix(DOMAIN_V1) {
+        (bytes, false)
+    } else if let Some(bytes) = bytes.strip_prefix(DOMAIN_V2) {
+        (bytes, true)
+    } else {
         return Err(integrity_error("unrecognized operation receipt format"));
     };
     let (key, bytes) = split_field::<32>(bytes)?;
@@ -222,6 +273,19 @@ fn decode_operation(
     let (request_digest, bytes) = split_field::<32>(bytes)?;
     let (commit_id, bytes) = split_field::<32>(bytes)?;
     let (txn, bytes) = split_field::<8>(bytes)?;
+    let (position, bytes) = if has_position {
+        let (root, bytes) = split_field::<32>(bytes)?;
+        let (version, bytes) = split_field::<8>(bytes)?;
+        let (writes, bytes) = split_field::<8>(bytes)?;
+        let position = OperationPosition {
+            sync_root: *root,
+            graph_version: u64::from_be_bytes(*version),
+            writes: u64::from_be_bytes(*writes),
+        };
+        (Some(position), bytes)
+    } else {
+        (None, bytes)
+    };
     let (len, result) = split_field::<4>(bytes)?;
     let txn_id = u64::from_be_bytes(*txn);
     let declared = u32::from_be_bytes(*len) as usize;
@@ -235,6 +299,7 @@ fn decode_operation(
         commit_id: Hash::from_bytes(*commit_id),
         txn_id,
         result,
+        position,
     })
 }
 
