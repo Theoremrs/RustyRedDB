@@ -1053,30 +1053,35 @@ impl InMemoryGraphStore {
     }
 
     pub fn query_nodes(&self, query: NodeQuery) -> Vec<NodeRecord> {
+        self.matching_nodes(&query).cloned().collect()
+    }
+
+    fn matching_nodes(&self, query: &NodeQuery) -> Box<dyn Iterator<Item = &NodeRecord> + '_> {
         let mut indexes =
             Vec::with_capacity(query.properties.len() + usize::from(query.label.is_some()));
         if let Some(label) = query.normalized_label() {
             let Some(ids) = self.label_index.get(&label) else {
-                return Vec::new();
+                return Box::new(std::iter::empty());
             };
             indexes.push(ids);
         }
         for (key, value) in &query.properties {
             let key = key.trim();
             if key.is_empty() {
-                return Vec::new();
+                return Box::new(std::iter::empty());
             }
             let Some(token) = property_index_token(value) else {
-                return Vec::new();
+                return Box::new(std::iter::empty());
             };
             let Some(ids) = self.property_index.get(&(key.to_owned(), token)) else {
-                return Vec::new();
+                return Box::new(std::iter::empty());
             };
             indexes.push(ids);
         }
 
-        let visible = |id: &String| {
-            if query.include_expired {
+        let include_expired = query.include_expired;
+        let visible = move |id: &String| {
+            if include_expired {
                 self.get_node_including_expired(id)
             } else {
                 self.get_node(id)
@@ -1085,22 +1090,16 @@ impl InMemoryGraphStore {
         let limit = query.bounded_limit();
         let Some((smallest, _)) = indexes.iter().enumerate().min_by_key(|(_, ids)| ids.len())
         else {
-            return self
-                .nodes
-                .keys()
-                .filter_map(visible)
-                .take(limit)
-                .cloned()
-                .collect();
+            return Box::new(self.nodes.keys().filter_map(visible).take(limit));
         };
         let candidates = indexes.swap_remove(smallest);
-        candidates
-            .iter()
-            .filter(|id| indexes.iter().all(|index| index.contains(*id)))
-            .filter_map(visible)
-            .take(limit)
-            .cloned()
-            .collect()
+        Box::new(
+            candidates
+                .iter()
+                .filter(move |id| indexes.iter().all(|index| index.contains(*id)))
+                .filter_map(visible)
+                .take(limit),
+        )
     }
 
     /// Read one stable, id-ordered label page without cloning the complete
@@ -2404,6 +2403,13 @@ impl GraphRead for InMemoryGraphStore {
 
     fn query_nodes(&self, query: NodeQuery) -> Vec<NodeRecord> {
         InMemoryGraphStore::query_nodes(self, query)
+    }
+
+    fn query_node_refs(
+        &self,
+        query: &NodeQuery,
+    ) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        Some(self.matching_nodes(query))
     }
 
     fn neighbors(&self, query: NeighborQuery) -> Vec<NeighborHit> {
