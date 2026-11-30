@@ -627,7 +627,8 @@ impl InMemoryGraphStore {
         let acquired_pin_receipts = std::mem::take(&mut prepared.acquired_pin_receipts);
         let write_result = (|| {
             if self.cold_nonresident_node_ids.remove(&node.id) {
-                self.committed_footprint.remove_cold_nonresident_id(&node.id);
+                self.committed_footprint
+                    .remove_cold_nonresident_id(&node.id);
             }
             self.record_historical_node_id(&node.id);
             let parent_hash = match self.nodes.get(&node.id) {
@@ -803,7 +804,8 @@ impl InMemoryGraphStore {
         }
         node.labels = normalize_labels(node.labels);
         if self.cold_nonresident_node_ids.remove(&node.id) {
-            self.committed_footprint.remove_cold_nonresident_id(&node.id);
+            self.committed_footprint
+                .remove_cold_nonresident_id(&node.id);
         }
         self.record_historical_node_id(&node.id);
         if node.content_hash.is_none() {
@@ -1385,15 +1387,13 @@ impl InMemoryGraphStore {
                 VectorIndex::new(dimension, Self::vector_index_seed(&key.0, &key.1))
             });
         }
-        let nodes = self.nodes.values().cloned().collect::<Vec<_>>();
-        for node in nodes {
-            if node.tombstone {
-                continue;
+        // Recovery calls this once per designation. The label index gives
+        // member IDs in node-map order. Copy each live member only while
+        // updating its vector indexes.
+        for id in self.node_ids_for_label(label) {
+            if let Some(node) = self.get_node(&id).cloned() {
+                self.auto_index_vectors(&node)?;
             }
-            if !node.labels.iter().any(|l| l == label) {
-                continue;
-            }
-            self.auto_index_vectors(&node)?;
         }
         Ok(())
     }
