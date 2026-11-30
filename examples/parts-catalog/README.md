@@ -1,0 +1,36 @@
+# Parts catalog
+
+Run the parts and suppliers example from the repository root.
+
+```sh
+cargo run --locked -p parts-catalog -- parts.rr
+```
+
+Run the reservation scenario with a path for a new local database.
+
+```sh
+cargo run --locked -p parts-catalog --example reserve-part -- reservations.rr
+```
+
+The scenario starts with five bolts. Two requests each evaluate a reservation for
+three against the same database value. The first commits and the second conflicts
+on its old basis. Requesting three again with a fresh operation ID on the new
+basis fails the stock check. A separate namespace can then reserve one bolt
+using the same operation key as the first request. After reopening the
+database, retrying the first request with its original basis recovers the
+commit and result that recorded two bolts remaining. The current stock is one
+bolt. Reusing the first operation ID with a different quantity conflicts.
+
+`ReservePart` takes a part ID and a positive quantity. Its evaluator proposes
+the inventory update, a reservation node, a fulfillment intent node, and the
+serialized JSON result together. The preview calls the same evaluator with a
+fixed database value and operation ID. One local commit records the graph
+updates and the original result. The scenario ends with the intent stored as
+pending.
+
+Version 1 hashes the UTF-8 part ID with a big-endian 64-bit byte-length prefix,
+followed by the quantity as a big-endian 64-bit integer. The SHA-256 input starts
+with the NUL-terminated tag `parts-catalog/reserve-part/arguments/v1`.
+The two graph IDs use the same SHA-256 digest of the NUL-terminated tag
+`parts-catalog/reservation/operation/v1` and the length-prefixed namespace and
+key in that order. The reducer refuses any live node at either generated ID.
