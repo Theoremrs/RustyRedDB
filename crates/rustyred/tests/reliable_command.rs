@@ -264,6 +264,20 @@ fn accepted_command_with_stale_mirror_requires_reopen_for_values_and_writes() {
         "redcore_operation_reopen_required"
     );
     assert_eq!(
+        db.engine()
+            .vector_search_with_receipt(Some("Counter"), "embedding", &[1.0, 0.0], 1)
+            .unwrap_err()
+            .code,
+        reopen_required
+    );
+    assert_eq!(
+        db.engine()
+            .vector_search_fenced("Counter", "embedding", &[1.0, 0.0], 1, None, None)
+            .unwrap_err()
+            .code,
+        reopen_required
+    );
+    assert_eq!(
         db.mutate(blocked).unwrap_err().code,
         "redcore_operation_reopen_required"
     );
