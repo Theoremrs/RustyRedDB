@@ -9,12 +9,17 @@
 //! Opening a database does not create a project, choose an embedding model,
 //! or contact the network. Vector values are whatever the caller stores.
 
+mod command;
 mod database;
 mod error;
 mod options;
 mod query;
 mod value;
 
+pub use command::{
+    CommandDurability, CommandError, CommandOutcome, CommandReceipt, CommandTransition,
+    EmbeddedCommand, OperationId,
+};
 pub use database::{Database, Inspection, MigrationReport};
 pub use error::{Error, ErrorBody, ErrorKind};
 pub use options::OpenOptions;

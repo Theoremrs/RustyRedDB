@@ -268,6 +268,18 @@ impl Database {
         Ok(DatabaseValue::new(file.database(), revision, lease))
     }
 
+    pub(crate) fn reliable_writer_id(&self) -> Result<&str, Error> {
+        self.native_writer()
+            .map(|file| file.database().as_str())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Storage,
+                    "reliable_commands_unsupported",
+                    "reliable commands require the writable native .RR graph",
+                )
+            })
+    }
+
     fn native_writer(&self) -> Option<&RustyRed> {
         self.file
             .as_ref()

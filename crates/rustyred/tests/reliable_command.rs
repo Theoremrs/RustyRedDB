@@ -1,0 +1,268 @@
+use rustyred::engine::hash::Hash;
+use rustyred::{
+    CommandError, CommandOutcome, CommandTransition, Database, DatabaseValue, EmbeddedCommand,
+    Error, NodeRecord, OperationId,
+};
+use serde_json::json;
+
+struct SetValue(u64);
+
+impl EmbeddedCommand for SetValue {
+    const NAME: &'static str = "test.set";
+    const VERSION: u32 = 1;
+
+    fn argument_digest(&self) -> Hash {
+        Hash::of(&self.0.to_be_bytes())
+    }
+
+    fn evaluate(&self, _: &DatabaseValue, _: &OperationId) -> Result<CommandTransition, Error> {
+        Ok(CommandTransition {
+            upserts: vec![NodeRecord::new(
+                "counter",
+                ["Counter"],
+                json!({"n": self.0}),
+            )],
+            result: self.0.to_be_bytes().to_vec(),
+        })
+    }
+}
+
+#[test]
+fn lost_reply_resolves_before_basis_check_and_survives_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("counter.rr");
+    let id = OperationId::new("producer", "42").unwrap();
+    let mut db = Database::create(&path).unwrap();
+    let initial = db.value().unwrap().basis().clone();
+    let accepted = db.commit_command(&id, &initial, &SetValue(4)).unwrap();
+    assert_eq!(accepted.receipt().result, 4u64.to_be_bytes());
+    let later = OperationId::new("another-producer", "42").unwrap();
+    let basis = db.value().unwrap().basis().clone();
+    db.commit_command(&later, &basis, &SetValue(8)).unwrap();
+    db.compact().unwrap();
+    drop(db);
+
+    let mut db = Database::open(path).unwrap();
+    let current = db.value().unwrap().basis().clone();
+    assert_eq!(
+        &db.lookup_operation(&id).unwrap().unwrap(),
+        accepted.receipt()
+    );
+    assert_eq!(
+        db.commit_command(&id, &initial, &SetValue(4)).unwrap(),
+        accepted
+    );
+    assert!(matches!(
+        db.commit_command(&id, &initial, &SetValue(5)),
+        Err(CommandError::Conflict(_))
+    ));
+    assert!(matches!(
+        db.commit_command(&id, &current, &SetValue(4)),
+        Err(CommandError::Conflict(_))
+    ));
+    assert!(matches!(
+        db.commit_command(
+            &OperationId::new("other", "42").unwrap(),
+            &initial,
+            &SetValue(4)
+        ),
+        Err(CommandError::Conflict(_))
+    ));
+    let value = db.value().unwrap();
+    assert_eq!(value.basis(), &current);
+    assert_eq!(
+        value.get_node("counter").unwrap().unwrap().properties["n"],
+        8
+    );
+}
+
+#[test]
+fn another_database_or_reader_cannot_resolve_for_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("a.rr");
+    let db = Database::create(&first).unwrap();
+    let basis = db.value().unwrap().basis().clone();
+    let id = OperationId::new("client", "1").unwrap();
+    drop(db);
+    assert!(Database::open_read_only(&first)
+        .unwrap()
+        .lookup_operation(&id)
+        .is_err());
+    let mut second = Database::create(dir.path().join("b.rr")).unwrap();
+    assert!(matches!(
+        second.commit_command(&id, &basis, &SetValue(4)),
+        Err(CommandError::Conflict(_))
+    ));
+    assert!(second.lookup_operation(&id).unwrap().is_none());
+}
+
+#[cfg(feature = "test-fault-injection")]
+#[test]
+fn unacknowledged_synced_root_resolves_both_domain_and_receipt_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unknown.rr");
+    let id = OperationId::new("producer", "1").unwrap();
+    let mut db = Database::create(&path).unwrap();
+    let initial = db.value().unwrap().basis().clone();
+    db.journal_for_test()
+        .inject_root_sync_failure_for_test(true, true);
+    assert!(matches!(
+        db.commit_command(&id, &initial, &SetValue(1)),
+        Err(CommandError::OutcomeUnknown(_))
+    ));
+    assert!(db.lookup_operation(&id).is_err());
+    drop(db);
+    let mut db = Database::open(path).unwrap();
+    let stored = db.lookup_operation(&id).unwrap().unwrap();
+    assert_eq!(
+        db.commit_command(&id, &initial, &SetValue(1))
+            .unwrap()
+            .receipt(),
+        &stored
+    );
+    let value = db.value().unwrap();
+    assert_eq!(value.basis().revision(), stored.revision);
+    assert_eq!(
+        value.get_node("counter").unwrap().unwrap().properties["n"],
+        1
+    );
+}
+
+#[cfg(feature = "test-fault-injection")]
+#[test]
+fn confirmed_rollback_leaves_neither_the_domain_nor_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollback.rr");
+    let mut db = Database::create(&path).unwrap();
+    let initial = db.value().unwrap().basis().clone();
+    let id = OperationId::new("producer", "1").unwrap();
+    db.journal_for_test()
+        .inject_root_append_failure_for_test(7, false);
+    assert!(matches!(
+        db.commit_command(&id, &initial, &SetValue(3)),
+        Err(CommandError::Rejected(_))
+    ));
+    drop(db);
+    let mut db = Database::open(path).unwrap();
+    assert!(db.lookup_operation(&id).unwrap().is_none());
+    let value = db.value().unwrap();
+    assert!(value.get_node("counter").unwrap().is_none());
+    assert_eq!(&initial, value.basis());
+    db.commit_command(&id, &initial, &SetValue(3)).unwrap();
+}
+
+#[cfg(feature = "test-fault-injection")]
+#[test]
+fn cleanup_failure_is_accepted_and_replay_returns_original_receipt() {
+    struct SupplyVector;
+    impl EmbeddedCommand for SupplyVector {
+        const NAME: &'static str = "test.supply.vector";
+        const VERSION: u32 = 1;
+        fn argument_digest(&self) -> Hash {
+            Hash::of(b"unit vector v1")
+        }
+        fn evaluate(&self, _: &DatabaseValue, _: &OperationId) -> Result<CommandTransition, Error> {
+            Ok(CommandTransition {
+                upserts: vec![NodeRecord::new("n", ["Vector"], json!({"v":[1.0,0.0]}))],
+                result: b"ok".to_vec(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("maintenance.rr");
+    let mut db = Database::create(&path).unwrap();
+    db.designate_vector("Vector", "v", 2).unwrap();
+    let basis = db.value().unwrap().basis().clone();
+    let id = OperationId::new("producer", "1").unwrap();
+    db.journal_for_test()
+        .inject_claimed_release_failure_for_test();
+    let CommandOutcome::CommittedWithMaintenanceFailure { receipt, .. } =
+        db.commit_command(&id, &basis, &SupplyVector).unwrap()
+    else {
+        panic!("the injected postcommit fault must be visible")
+    };
+    drop(db);
+    let mut db = Database::open(path).unwrap();
+    assert_eq!(db.lookup_operation(&id).unwrap().unwrap(), receipt);
+    assert_eq!(
+        db.commit_command(&id, &basis, &SupplyVector)
+            .unwrap()
+            .receipt(),
+        &receipt
+    );
+    assert_eq!(db.value().unwrap().basis().revision(), receipt.revision);
+}
+
+#[test]
+fn process_exit_before_reply_is_recoverable_by_operation_id() {
+    const CHILD_PATH: &str = "RUSTYRED_TEST_LOST_REPLY_PATH";
+    let id = OperationId::new("checkout", "once").unwrap();
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let mut db = Database::open(path).unwrap();
+        let basis = db.value().unwrap().basis().clone();
+        db.commit_command(&id, &basis, &SetValue(12)).unwrap();
+        // The caller receives no reply. Skipping destructors also exercises
+        // OS writer-lock release on process death.
+        std::process::exit(75);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crash.rr");
+    let basis = Database::create(&path)
+        .unwrap()
+        .value()
+        .unwrap()
+        .basis()
+        .clone();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process_exit_before_reply_is_recoverable_by_operation_id",
+        ])
+        .env(CHILD_PATH, &path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(75));
+
+    let mut db = Database::open(&path).unwrap();
+    let original = db.lookup_operation(&id).unwrap().unwrap();
+    assert_eq!(
+        &original,
+        db.commit_command(&id, &basis, &SetValue(12))
+            .unwrap()
+            .receipt()
+    );
+    assert_eq!(db.value().unwrap().basis().revision(), original.revision);
+}
+
+#[test]
+fn oversized_transition_is_rejected_before_publication() {
+    struct Oversized;
+    impl EmbeddedCommand for Oversized {
+        const NAME: &'static str = "test.oversized";
+        const VERSION: u32 = 1;
+        fn argument_digest(&self) -> Hash {
+            Hash::of(&[])
+        }
+        fn evaluate(&self, _: &DatabaseValue, _: &OperationId) -> Result<CommandTransition, Error> {
+            Ok(CommandTransition {
+                upserts: vec![NodeRecord::new(
+                    "large",
+                    ["Record"],
+                    json!({"text": "x".repeat(4 * 1024 * 1024)}),
+                )],
+                result: vec![],
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::create(dir.path().join("budget.rr")).unwrap();
+    let basis = db.value().unwrap().basis().clone();
+    let id = OperationId::new("producer", "big").unwrap();
+    assert!(
+        matches!(db.commit_command(&id, &basis, &Oversized), Err(CommandError::Rejected(e)) if e.code == "command_batch_size")
+    );
+    assert_eq!(&basis, db.value().unwrap().basis());
+    assert!(db.lookup_operation(&id).unwrap().is_none());
+}

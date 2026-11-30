@@ -21,3 +21,18 @@ Compaction refuses a reachable set that omits the current catalog or any named r
 Temporary lock state is the flock, not a second authoritative file. Do not copy a file while a writer still has it open.
 
 `object_store` is compiled with its `aws` feature because the history publisher names `AmazonS3Builder`. Create, open, query, and verify of a local file do not construct that client.
+
+## Native accepted command records
+
+Reliable commands add the optional catalog root `operations` on first acceptance. The existing graph, RedCore and applicable secondary roots plus the new index root use one conditional catalog publication. The existing header, graph commit preimage and graph record encodings remain format 1 where previously defined. Ordinary legacy operations preserve the named-root map.
+
+The root is an existing ordered Prolly tree keyed by the canonical prefixed hash of the scoped operation. A leaf entry uses the existing node tag, a clear tombstone bit, and a hash of the receipt bytes. The receipt begins with ASCII `rustyred.operation`, a zero byte and version byte 1. Three raw 32-byte hashes follow (scoped key, request digest, accepted logical graph commit), followed by the big-endian u64 transaction number, big-endian u32 result length and that many result bytes. The local receipt references the logical graph commit, whose hash is independent of the receipt index. A pruned historical graph can keep its original command receipt. Compaction walks the operation index and verifies the bounded receipt bytes.
+
+The scoped key and request preimages each start with an ASCII domain and a zero byte. Each remaining field has an unsigned 64-bit big-endian byte length followed by its exact bytes.
+
+| Domain | Ordered fields |
+| --- | --- |
+| `rustyred.operation-key.v1` | UTF-8 file database ID, namespace, key |
+| `rustyred.command-request.v1` | Raw scoped key hash, UTF-8 expected database ID, big-endian u64 expected transaction, optional raw logical commit, optional raw logical tree root, one-byte record codec version, UTF-8 reducer name, big-endian u32 reducer version, raw argument digest |
+
+Absent hashes occupy zero-length fields. No receipt expiry, epoch reset, provider execution or cross-owner transaction is encoded. Older compaction walkers refuse the unknown root. Use a reader/writer that understands `operations` after the first command, and retain the accepted file and receipt history across any rollback. No automatic conversion of earlier databases is required.
