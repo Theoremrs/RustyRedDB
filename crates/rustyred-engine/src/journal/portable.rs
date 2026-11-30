@@ -4,7 +4,7 @@ use theorem_oplog::LogFile;
 
 use super::{
     ensure_address, journal_io, load_chunk_at_with_bounds, scan_complete_snapshot, HashMap,
-    RecordLocation, MAX_QUIESCENT_SNAPSHOT_CHUNKS,
+    MountDecodeBudget, RecordLocation, MAX_QUIESCENT_SNAPSHOT_CHUNKS,
 };
 use crate::chunk_store::{ChunkStore, CommitMeta, CommittedRoot};
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
@@ -13,7 +13,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct PortableJournal {
-    source: Mutex<LogCursor>,
+    source: Mutex<LogSource>,
     index: HashMap<Hash, RecordLocation>,
     root: Option<Hash>,
 }
@@ -24,11 +24,16 @@ impl PortableJournal {
         length: u64,
         offset: u64,
         frames: usize,
+        mount_decode_bytes: usize,
     ) -> GraphStoreResult<(Self, Option<CommittedRoot>)> {
         let mut source = LogCursor {
             file: source,
             length,
             position: 0,
+        };
+        let mut decode = MountDecodeBudget {
+            limit: mount_decode_bytes,
+            decoded: 0,
         };
         let scan = scan_complete_snapshot(
             &mut source,
@@ -36,12 +41,16 @@ impl PortableJournal {
             offset,
             MAX_QUIESCENT_SNAPSHOT_CHUNKS,
             frames.min(MAX_QUIESCENT_SNAPSHOT_CHUNKS),
+            Some(&mut decode),
         )?;
         source.verify_length()?;
         let root = scan.committed.as_ref().map(|head| head.root);
         Ok((
             Self {
-                source: Mutex::new(source),
+                source: Mutex::new(LogSource {
+                    cursor: source,
+                    mount_decode: Some(decode),
+                }),
                 index: scan.index,
                 root,
             },
@@ -49,17 +58,36 @@ impl PortableJournal {
         ))
     }
 
+    pub(crate) fn finish_mount(&self) -> GraphStoreResult<usize> {
+        let mut source = self
+            .source
+            .lock()
+            .map_err(|_| read_error("retained journal handle is poisoned"))?;
+        let decode = source.mount_decode.take().expect("mount finishes once");
+        Ok(decode.decoded)
+    }
+
     fn read(&self, address: Hash, max_bytes: Option<usize>) -> GraphStoreResult<Option<Arc<[u8]>>> {
         let mut source = self
             .source
             .lock()
             .map_err(|_| read_error("retained journal handle is poisoned"))?;
-        source.verify_length()?;
+        let LogSource {
+            cursor,
+            mount_decode,
+        } = &mut *source;
+        cursor.verify_length()?;
         let Some(location) = self.index.get(&address) else {
             return Ok(None);
         };
-        let end = source.length;
-        let bytes = load_chunk_at_with_bounds(&mut *source, location.offset, max_bytes, Some(end))?;
+        let end = cursor.length;
+        let bytes = load_chunk_at_with_bounds(
+            cursor,
+            location.offset,
+            max_bytes,
+            Some(end),
+            mount_decode.as_mut(),
+        )?;
         ensure_address(address, &bytes)?;
         Ok(Some(bytes))
     }
@@ -103,6 +131,11 @@ impl ChunkStore for PortableJournal {
     fn read_root(&self) -> GraphStoreResult<Option<Hash>> {
         Ok(self.root)
     }
+}
+
+struct LogSource {
+    cursor: LogCursor,
+    mount_decode: Option<MountDecodeBudget>,
 }
 
 struct LogCursor {

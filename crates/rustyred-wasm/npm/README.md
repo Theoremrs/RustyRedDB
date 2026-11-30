@@ -61,11 +61,16 @@ sync access handle. An absent path remains absent. The caller supplies a
 complete, quiescent canonical `.RR` or immutable export and keeps the generation
 selected for the reader's lifetime. Release the handle with `snapshot.free()`.
 
-The limit keys are `sourceBytes`, `frames`, `stateBytes` and `pointBytes`.
-`basis()` returns the database and physical, catalog, logical and payload
-roots as JSON text. `getNode(id)` returns one node or JSON `null`. The mount
-scans the bounded physical journal, verifies framing and builds the index.
-Subsequent point reads use that index and the separate cumulative point limit.
+The limit keys are `sourceBytes`, `frames`, `mountDecodeBytes`, `stateBytes`
+and `pointBytes`. `basis()` returns the database and physical, catalog, logical
+and payload roots as JSON text. It also reports the `mountDecodedBytes`
+charged during open. `getNode(id)` returns one node or JSON `null`.
+
+The mount checks source size and frame count and charges each frame's declared
+decoded bytes before payload allocation or decompression. Re-reading a frame to
+validate a duplicate, catalog, or graph descriptor consumes the same mount
+budget. Subsequent point reads use the captured index and their separate
+cumulative point limit.
 
 The browser oracle can include this profile by setting `RUSTYRED_CANONICAL_FIXTURE`
 to the disposable file produced by `cargo run --locked -p rustyred-wasm

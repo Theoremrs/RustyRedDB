@@ -84,6 +84,7 @@ fn limits() -> PortableSnapshotLimits {
     PortableSnapshotLimits {
         source_bytes: 1 << 20,
         frames: 256,
+        mount_decode_bytes: 1 << 20,
         state_bytes: 64 * 1024,
         point_bytes: 64 * 1024,
     }
@@ -190,4 +191,98 @@ fn empty_snapshot_retains_the_selected_source_until_drop() {
     assert_eq!(Arc::strong_count(&source.0), 2);
     drop(snapshot);
     assert_eq!(Arc::strong_count(&source.0), 1);
+}
+
+#[test]
+fn mount_counts_compressed_cold_frames_and_verification_rereads() {
+    use rustyred_thg_core::chunk_store::ChunkStore;
+    use rustyred_thg_core::hash::Hash;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("snapshot.RR");
+    let initial = fixture(&path);
+    let device = DeviceId::new("portable-fixture");
+    let first = vec![b'A'; 128 * 1024];
+    let second = vec![b'B'; first.len()];
+    let append = |bytes: &[u8]| {
+        let file = RustyRed::open(&path, &device).unwrap();
+        file.store().write(&[(Hash::of(bytes), bytes)]).unwrap();
+        drop(file);
+        std::fs::read(&path).unwrap()
+    };
+    let with_first = append(&first);
+    let bytes = append(&second);
+    let first_frame = &with_first[initial.len()..];
+    let second_frame = &bytes[with_first.len()..];
+    assert_eq!(
+        first_frame[42], 1,
+        "the native writer compressed the first cold frame"
+    );
+    assert_eq!(
+        second_frame[42], 1,
+        "the native writer compressed the second cold frame"
+    );
+    assert!(
+        bytes.len() < first.len(),
+        "the physical source is much smaller than its decoded work"
+    );
+
+    let baseline =
+        RustyRed::open_portable_graph_snapshot(Box::new(ObservedLog::new(bytes.clone())), limits())
+            .unwrap();
+    let mut scan_decoded = 0;
+    let mut offset = RR_HEADER_LEN as usize;
+    while offset < bytes.len() {
+        scan_decoded +=
+            u32::from_le_bytes(bytes[offset + 38..offset + 42].try_into().unwrap()) as usize;
+        let encoded =
+            u32::from_le_bytes(bytes[offset + 43..offset + 47].try_into().unwrap()) as usize;
+        offset += 51 + encoded;
+    }
+    assert!(
+        baseline.mount_decoded_bytes > scan_decoded,
+        "catalog and state verification are charged too"
+    );
+
+    let mut repeated = bytes;
+    repeated.extend_from_slice(first_frame);
+    let expected = baseline.mount_decoded_bytes + 2 * first.len();
+    let at_limit = RustyRed::open_portable_graph_snapshot(
+        Box::new(ObservedLog::new(repeated.clone())),
+        PortableSnapshotLimits {
+            mount_decode_bytes: expected,
+            ..limits()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        at_limit.mount_decoded_bytes, expected,
+        "a duplicate also re-reads the earlier frame"
+    );
+    assert_eq!(at_limit.committed, baseline.committed);
+    assert_eq!(
+        at_limit.graph.unwrap().get_node("note").unwrap(),
+        baseline.graph.unwrap().get_node("note").unwrap()
+    );
+
+    for budget in [first.len() - 1, expected - 1] {
+        let error = RustyRed::open_portable_graph_snapshot(
+            Box::new(ObservedLog::new(repeated.clone())),
+            PortableSnapshotLimits {
+                mount_decode_bytes: budget,
+                ..limits()
+            },
+        )
+        .err()
+        .expect("a compressed or repeated frame must consume the mount budget");
+        assert_eq!(error.code, "rr_snapshot_mount_decode_limit");
+    }
+    #[cfg(unix)]
+    assert!(RustyRed::open_graph_snapshot(&path, 64 * 1024, 64 * 1024)
+        .unwrap()
+        .1
+        .unwrap()
+        .get_node("note")
+        .unwrap()
+        .is_some());
 }

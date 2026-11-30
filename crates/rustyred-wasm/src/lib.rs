@@ -438,6 +438,7 @@ mod glue {
     struct SnapshotRequestLimits {
         source_bytes: u32,
         frames: u32,
+        mount_decode_bytes: u32,
         state_bytes: u32,
         point_bytes: u32,
     }
@@ -471,6 +472,7 @@ mod glue {
                 PortableSnapshotLimits {
                     source_bytes: u64::from(limits.source_bytes),
                     frames: limits.frames as usize,
+                    mount_decode_bytes: limits.mount_decode_bytes as usize,
                     state_bytes: limits.state_bytes as usize,
                     point_bytes: limits.point_bytes as usize,
                 },
@@ -490,6 +492,7 @@ mod glue {
                 "transaction": graph.map(|head| head.transaction().to_string()),
                 "logicalRoot": graph.map(|head| head.logical_root().to_prefixed()),
                 "payloadRoot": graph.map(|head| head.payload_root().to_prefixed()),
+                "mountDecodedBytes": self.snapshot.mount_decoded_bytes,
             })
             .to_string()
         }

@@ -18,10 +18,12 @@ Reads are pinned to the catalog recovered at open. They are not a live view of a
 an already selected, retained `LogFile`. It verifies the same identity block,
 strict physical journal and root catalogs as the native point reader. Opening
 is bounded by the source length and frame count, and each encoded frame must
-fit inside the physical extent before allocation. Decoded frame, index, state
-and point limits still apply. The cold scan reads the admitted journal and may
-re-read catalog chunks during verification. A retained point read uses the
-verified index and has its own cumulative chunk-byte limit. The caller owns
+fit inside the physical extent before allocation. A cumulative mount decode
+budget charges declared decoded bytes before frame allocation, including
+re-reads for duplicate frames, catalog checks and graph descriptors. Mount
+reports the charged bytes. Existing frame, index and descriptor bounds also
+apply. A retained point read uses the verified index and its own cumulative
+chunk-byte limit. The caller owns
 generation selection and must exclude mutation and reclamation for the
 lifetime of the point reader.
 

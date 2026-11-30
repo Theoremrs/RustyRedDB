@@ -78,6 +78,8 @@ pub struct PortableSnapshotLimits {
     pub source_bytes: u64,
     /// Maximum frames in the source. The reader also has a fixed index ceiling.
     pub frames: usize,
+    /// Maximum cumulative decoded bytes of all frame reads during the mount.
+    pub mount_decode_bytes: usize,
     /// Maximum encoded and decoded bytes of each opened state descriptor.
     pub state_bytes: usize,
     /// Maximum cumulative chunk bytes for an individual graph point read.
@@ -89,6 +91,8 @@ pub struct PortableGraphSnapshot {
     pub database: DatabaseId,
     pub committed: Option<CommittedRoot>,
     pub graph: Option<PinnedGraphHead>,
+    /// Decoded bytes admitted during the mount, including verification re-reads.
+    pub mount_decoded_bytes: usize,
     // Keep the selected handle even when the journal has no committed graph.
     _source: Arc<PortableJournal>,
 }
@@ -366,8 +370,13 @@ impl RustyRed {
                 ),
             ));
         }
-        let (store, committed) =
-            PortableJournal::open(source, length, RR_HEADER_LEN, limits.frames)?;
+        let (store, committed) = PortableJournal::open(
+            source,
+            length,
+            RR_HEADER_LEN,
+            limits.frames,
+            limits.mount_decode_bytes,
+        )?;
         let store = Arc::new(store);
         let graph = crate::graph_store::pin_graph_snapshot(
             store.clone(),
@@ -375,10 +384,12 @@ impl RustyRed {
             limits.state_bytes,
             limits.point_bytes,
         )?;
+        let mount_decoded_bytes = store.finish_mount()?;
         Ok(PortableGraphSnapshot {
             database: header.database().clone(),
             committed,
             graph,
+            mount_decoded_bytes,
             _source: store,
         })
     }

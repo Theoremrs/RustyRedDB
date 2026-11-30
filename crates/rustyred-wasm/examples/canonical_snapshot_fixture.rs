@@ -11,4 +11,13 @@ fn main() {
             json!({"title": "Retained canonical record"}),
         ))
         .expect("commit the canonical fixture");
+    for (id, content) in [("cold-a", "A"), ("cold-b", "B")] {
+        database
+            .upsert_node(NodeRecord::new(
+                id,
+                ["Cold"],
+                json!({"content": content.repeat(12 * 1024)}),
+            ))
+            .expect("commit compressed cold data");
+    }
 }

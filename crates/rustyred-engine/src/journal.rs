@@ -1841,8 +1841,14 @@ fn scan_journal(
         max_distinct_chunks,
     } = mode
     {
-        let scan =
-            scan_complete_snapshot(file, file_len, body_offset, max_distinct_chunks, usize::MAX)?;
+        let scan = scan_complete_snapshot(
+            file,
+            file_len,
+            body_offset,
+            max_distinct_chunks,
+            usize::MAX,
+            None,
+        )?;
         file.seek(SeekFrom::End(0))
             .map_err(|error| journal_io("seek journal end", error))?;
         return Ok(scan.into_parts());
@@ -1856,7 +1862,7 @@ fn scan_journal(
             read_frame(&mut reader)
         };
         match frame_result {
-            Ok(frame) => offset = scan.accept(file, offset, frame, None, None)?,
+            Ok(frame) => offset = scan.accept(file, offset, frame, None, None, None)?,
             Err(FrameReadError::Partial) => {
                 if mode.requires_complete_frames() {
                     return Err(strict_frame_error(offset, FrameReadError::Partial));
@@ -1935,6 +1941,27 @@ fn scan_journal(
     Ok(scan.into_parts())
 }
 
+struct MountDecodeBudget {
+    limit: usize,
+    decoded: usize,
+}
+
+impl MountDecodeBudget {
+    fn charge(&mut self, decoded: usize) -> GraphStoreResult<()> {
+        let remaining = self.limit - self.decoded;
+        if decoded > remaining {
+            return Err(GraphStoreError::new(
+                "rr_snapshot_mount_decode_limit",
+                format!(
+                    "mount frame requires {decoded} decoded bytes, remaining budget is {remaining}"
+                ),
+            ));
+        }
+        self.decoded += decoded;
+        Ok(())
+    }
+}
+
 struct JournalScan {
     index: HashMap<Hash, RecordLocation>,
     chunk_lengths: HashMap<Hash, u64>,
@@ -1969,6 +1996,7 @@ impl JournalScan {
         frame: DecodedFrame,
         max_distinct_chunks: Option<usize>,
         file_end: Option<u64>,
+        decode: Option<&mut MountDecodeBudget>,
     ) -> GraphStoreResult<u64> {
         let next = offset
             .checked_add(frame.frame_len)
@@ -1978,7 +2006,7 @@ impl JournalScan {
                 ensure_address(frame.address, &frame.payload)?;
                 if let Some(existing) = self.index.get(&frame.address).copied() {
                     let existing_bytes =
-                        load_chunk_at_with_bounds(file, existing.offset, None, file_end)?;
+                        load_chunk_at_with_bounds(file, existing.offset, None, file_end, decode)?;
                     if existing_bytes.as_ref() != frame.payload.as_slice() {
                         return Err(corrupt(format!(
                             "duplicate chunk address {} has different payload bytes",
@@ -2004,7 +2032,7 @@ impl JournalScan {
             RecordKind::Root => {
                 let root = CommittedRoot::from_bytes(&frame.payload)?;
                 root.verify_commit(frame.address)?;
-                validate_catalog_against_index(file, &self.index, root.root, file_end)?;
+                validate_catalog_against_index(file, &self.index, root.root, file_end, decode)?;
                 if let Some(previous) = &self.committed {
                     if root.meta.parents != vec![previous.commit] {
                         return Err(corrupt(format!(
@@ -2034,6 +2062,7 @@ fn scan_complete_snapshot(
     body_offset: u64,
     max_distinct_chunks: usize,
     max_frames: usize,
+    mut decode: Option<&mut MountDecodeBudget>,
 ) -> GraphStoreResult<JournalScan> {
     let mut scan = JournalScan::new(body_offset);
     let mut offset = body_offset;
@@ -2047,14 +2076,16 @@ fn scan_complete_snapshot(
         }
         file.seek(SeekFrom::Start(offset))
             .map_err(|error| journal_io("seek journal scan", error))?;
-        let frame = read_frame_in_extent(file, None, Some(file_len - offset))
-            .map_err(|error| strict_frame_error(offset, error))?;
+        let frame =
+            read_frame_in_extent(file, None, Some(file_len - offset), decode.as_deref_mut())
+                .map_err(|error| strict_frame_error(offset, error))?;
         offset = scan.accept(
             file,
             offset,
             frame,
             Some(max_distinct_chunks),
             Some(file_len),
+            decode.as_deref_mut(),
         )?;
         frames += 1;
     }
@@ -2263,7 +2294,7 @@ fn load_chunk_at_bounded(
     offset: u64,
     max_bytes: Option<usize>,
 ) -> GraphStoreResult<Arc<[u8]>> {
-    load_chunk_at_with_bounds(file, offset, max_bytes, None)
+    load_chunk_at_with_bounds(file, offset, max_bytes, None, None)
 }
 
 fn load_chunk_at_with_bounds(
@@ -2271,20 +2302,22 @@ fn load_chunk_at_with_bounds(
     offset: u64,
     max_bytes: Option<usize>,
     file_end: Option<u64>,
+    decode: Option<&mut MountDecodeBudget>,
 ) -> GraphStoreResult<Arc<[u8]>> {
     let available = file_end.map(|end| end.saturating_sub(offset));
     file.seek(SeekFrom::Start(offset))
         .map_err(|error| journal_io("seek chunk", error))?;
     let mut reader = BufReader::new(file);
-    let frame =
-        read_frame_in_extent(&mut reader, max_bytes, available).map_err(|error| match error {
+    let frame = read_frame_in_extent(&mut reader, max_bytes, available, decode).map_err(
+        |error| match error {
             FrameReadError::Partial
             | FrameReadError::BadCrc { .. }
             | FrameReadError::ZeroedHeader => {
                 corrupt(format!("stored chunk frame at offset {offset} is torn"))
             }
             FrameReadError::Semantic(error) | FrameReadError::Io(error) => error,
-        })?;
+        },
+    )?;
     if frame.kind != RecordKind::Chunk {
         return Err(corrupt(format!(
             "index offset {offset} points to a root record"
@@ -2368,6 +2401,7 @@ fn validate_catalog_against_index(
     index: &HashMap<Hash, RecordLocation>,
     catalog_address: Hash,
     file_end: Option<u64>,
+    mut decode: Option<&mut MountDecodeBudget>,
 ) -> GraphStoreResult<RootCatalog> {
     let location = index.get(&catalog_address).copied().ok_or_else(|| {
         GraphStoreError::new(
@@ -2375,7 +2409,8 @@ fn validate_catalog_against_index(
             format!("root catalog {catalog_address} is missing"),
         )
     })?;
-    let bytes = load_chunk_at_with_bounds(file, location.offset, None, file_end)?;
+    let bytes =
+        load_chunk_at_with_bounds(file, location.offset, None, file_end, decode.as_deref_mut())?;
     ensure_address(catalog_address, &bytes)?;
     let catalog = RootCatalog::from_bytes(&bytes)?;
     if catalog.address()? != catalog_address {
@@ -2392,7 +2427,13 @@ fn validate_catalog_against_index(
                 format!("root catalog entry {name:?} points to missing chunk {address}"),
             )
         })?;
-        let bytes = load_chunk_at_with_bounds(file, location.offset, None, file_end)?;
+        let bytes = load_chunk_at_with_bounds(
+            file,
+            location.offset,
+            None,
+            file_end,
+            decode.as_deref_mut(),
+        )?;
         ensure_address(*address, &bytes)?;
     }
     Ok(catalog)
@@ -2430,13 +2471,14 @@ fn read_frame_bounded(
     reader: &mut impl Read,
     max_bytes: Option<usize>,
 ) -> Result<DecodedFrame, FrameReadError> {
-    read_frame_in_extent(reader, max_bytes, None)
+    read_frame_in_extent(reader, max_bytes, None, None)
 }
 
 fn read_frame_in_extent(
     reader: &mut impl Read,
     max_bytes: Option<usize>,
     available: Option<u64>,
+    decode: Option<&mut MountDecodeBudget>,
 ) -> Result<DecodedFrame, FrameReadError> {
     let mut fixed = [0_u8; RECORD_HEADER_LEN];
     read_exact_classified(reader, &mut fixed)?;
@@ -2499,6 +2541,11 @@ fn read_frame_in_extent(
     .map_err(|_| FrameReadError::Semantic(size_overflow()))?;
     if available.is_some_and(|available| frame_len > available) {
         return Err(FrameReadError::Partial);
+    }
+    if let Some(decode) = decode {
+        decode
+            .charge(decoded_len)
+            .map_err(FrameReadError::Semantic)?;
     }
     let mut encoded = Vec::with_capacity(encoded_len);
     (&mut *reader)

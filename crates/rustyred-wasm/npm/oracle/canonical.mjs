@@ -34,7 +34,7 @@ export async function verifyCanonicalSnapshot(page, path, check) {
       }, { once: true })
       worker.postMessage(request)
     })
-    const limits = { sourceBytes: 1 << 20, frames: 256, stateBytes: 64 << 10, pointBytes: 64 << 10 }
+    const limits = { sourceBytes: 1 << 20, frames: 256, mountDecodeBytes: 4 << 20, stateBytes: 64 << 10, pointBytes: 64 << 10 }
     const open = (worker, file = selected, budgets = limits, dir = directory) =>
       call(worker, { op: 'open', directory: dir, file, limits: budgets })
     await write(selected, bytes)
@@ -57,6 +57,9 @@ export async function verifyCanonicalSnapshot(page, path, check) {
       await call(worker, { op: 'close' })
       const small = await open(worker, selected, { ...limits, sourceBytes: bytes.length - 1 })
       const frames = await open(worker, selected, { ...limits, frames: 0 })
+      const exactDecode = await open(worker, selected, { ...limits, mountDecodeBytes: mounted.value.mountDecodedBytes })
+      await call(worker, { op: 'close' })
+      const shortDecode = await open(worker, selected, { ...limits, mountDecodeBytes: mounted.value.mountDecodedBytes - 1 })
       const badLimits = await open(worker, selected, { ...limits, sourceBytes: -1 })
       const foreign = await open(worker, 'foreign.RR')
       const torn = await open(worker, 'torn.RR')
@@ -65,7 +68,7 @@ export async function verifyCanonicalSnapshot(page, path, check) {
       const selectedAfter = await read(selected)
       const tornAfter = await read('torn.RR')
       return {
-        mounted, busy, row, missing, empty, emptyBusy, zeroOpen, zeroRead, small, frames, badLimits, foreign, torn,
+        mounted, busy, row, missing, empty, emptyBusy, zeroOpen, zeroRead, small, frames, exactDecode, shortDecode, badLimits, foreign, torn,
         missingFile, missingDir, selectedAfter, tornAfter,
         fileAbsent: await absent(dir, 'getFileHandle', 'absent.RR'),
         directoryAbsent: await absent(root, 'getDirectoryHandle', 'absent-canonical-directory'),
@@ -78,20 +81,24 @@ export async function verifyCanonicalSnapshot(page, path, check) {
   const exact = (a, b) => a.length === b.length && a.every((byte, i) => byte === b[i])
   const basis = result.mounted.value
   check('canonical OPFS mount preserves a physical and logical basis',
-    basis?.transaction === '1' && /^sha256:[0-9a-f]{64}$/.test(basis.physicalCommit)
+    basis?.transaction === '3' && /^sha256:[0-9a-f]{64}$/.test(basis.physicalCommit)
       && /^sha256:[0-9a-f]{64}$/.test(basis.catalogRoot)
       && /^sha256:[0-9a-f]{64}$/.test(basis.logicalRoot)
       && /^sha256:[0-9a-f]{64}$/.test(basis.payloadRoot),
-    { mountMs: result.mounted.elapsedMs, sourceBytes: bytes.length })
+    { mountMs: result.mounted.elapsedMs, sourceBytes: bytes.length, mountDecodedBytes: basis?.mountDecodedBytes })
   check('canonical OPFS retained point reads and access handle',
     result.row.value?.properties.title === 'Retained canonical record'
       && result.missing.value === null && result.busy.code === 'rr_open_io'
       && result.empty.value?.physicalCommit === null && result.emptyBusy.code === 'rr_open_io',
     { pointMs: result.row.elapsedMs })
   check('canonical OPFS refuses source, frame and zero point budgets',
-    result.zeroOpen.value?.transaction === '1' && result.zeroRead.code === 'chunk_read_bound_refused'
+    result.zeroOpen.value?.transaction === '3' && result.zeroRead.code === 'chunk_read_bound_refused'
       && result.small.code === 'rr_snapshot_source_limit' && result.frames.code === 'chunk_store_snapshot_frame_limit'
       && result.badLimits.code === 'invalid_arguments')
+  check('canonical OPFS charges compressed frames at the exact mount decode threshold',
+    basis?.mountDecodedBytes > bytes.length
+      && result.exactDecode.value?.mountDecodedBytes === basis?.mountDecodedBytes
+      && result.shortDecode.code === 'rr_snapshot_mount_decode_limit')
   check('canonical OPFS leaves refused input and absent paths intact',
     result.foreign.code === 'rr_not_a_database' && result.torn.code === 'chunk_store_inventory_torn_tail'
       && result.missingFile.code === 'rr_open_io' && result.missingDir.code === 'rr_open_io'
