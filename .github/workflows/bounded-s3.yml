@@ -7,6 +7,7 @@ on:
       - "crates/rustyred-engine/src/history_object_store/**"
       - "crates/rustyred-engine/tests/s3_bounded_chunks.rs"
       - "crates/rustyred-engine/tests/s3_create_outcome.rs"
+      - "crates/rustyred-engine/tests/s3_multipart_cleanup.rs"
       - "scripts/s3-lost-create-reply.py"
 permissions:
   contents: read
@@ -26,9 +27,12 @@ jobs:
           AWS_ENDPOINT_URL_S3: http://127.0.0.1:19430
           RUSTYRED_S3_TEST_PREFIX: integration
           CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_BUILD_JOBS: "2"
         run: |
           set -euo pipefail
           cargo test --locked -p rustyred-engine --lib history_object_store::tests
+          cargo test --locked -p rustyred-engine --lib \
+            history_object_store::multipart::tests::guards_s3_control_body_limit -- --exact
           cargo test --locked -p rustyred-engine --test s3_bounded_chunks --no-run
           root=$(mktemp -d)
           curl --fail --silent --show-error --location --retry 3 \
@@ -38,6 +42,7 @@ jobs:
           export AWS_SECRET_ACCESS_KEY
           AWS_SECRET_ACCESS_KEY=$(openssl rand -hex 24)
           MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+            MINIO_API_STALE_UPLOADS_EXPIRY=25s MINIO_API_STALE_UPLOADS_CLEANUP_INTERVAL=1s \
             "$root/minio" server --address 127.0.0.1:19430 --console-address 127.0.0.1:19431 "$root/data" >"$root/server.log" 2>&1 &
           server_pid=$!
           trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" || true; rm -rf "$root"' EXIT
@@ -52,3 +57,59 @@ jobs:
           RUSTYRED_S3_DROP_ACK_ENDPOINT=$(cat "$root/relay")
           cargo test --locked -p rustyred-engine --test s3_create_outcome -- --ignored
           test -s "$root/accepted"
+          export RUSTYRED_S3_MULTIPART_SOURCE_BUCKET=versioned-source
+          aws --endpoint-url "$AWS_ENDPOINT_URL_S3" s3api create-bucket \
+            --bucket "$RUSTYRED_S3_MULTIPART_SOURCE_BUCKET"
+          aws --endpoint-url "$AWS_ENDPOINT_URL_S3" s3api put-bucket-versioning \
+            --bucket "$RUSTYRED_S3_MULTIPART_SOURCE_BUCKET" --versioning-configuration Status=Enabled
+          RUSTYRED_S3_MULTIPART_LEAVE_FOR_EXPIRY=1 cargo test --locked -p rustyred-engine --lib \
+            history_object_store::multipart::tests::guarded_multipart_qualifies_pinned_copy_and_recovery \
+            -- --exact --ignored --nocapture 2>&1 | tee "$root/multipart.log"
+          grep -F 'test history_object_store::multipart::tests::guarded_multipart_qualifies_pinned_copy_and_recovery ... ok' \
+            "$root/multipart.log"
+          active_uploads() {
+            aws --endpoint-url "$AWS_ENDPOINT_URL_S3" s3api list-multipart-uploads \
+              --bucket "$AWS_BUCKET_NAME" --prefix "$1" \
+              --no-paginate --max-uploads 1 --query 'length(Uploads || `[]`)' --output text
+          }
+          # This MinIO release supports exact key inventory, including when the
+          # AWS query parameter is named prefix.
+          canceled_key=$(sed -n 's/^fixture_pending_multipart_key=//p' "$root/multipart.log")
+          test -n "$canceled_key"
+          test "$(active_uploads "$canceled_key")" = 1
+          for _ in {1..25}; do
+            uploads=$(active_uploads "$canceled_key")
+            if test "$uploads" = 0; then break; fi
+            sleep 2
+          done
+          test "$uploads" = 0
+          printf 'disposable_minio_stale_uploads_expired=1\n'
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/minio/mc/releases/download/RELEASE.2025-08-13T08-35-41Z/mc.linux-amd64.RELEASE.2025-08-13T08-35-41Z -o "$root/mc"
+          (cd "$root" && echo '01f866e9c5f9b87c2b09116fa5d7c06695b106242d829a8bb32990c00312e891  mc' | sha256sum -c -)
+          chmod 700 "$root/mc"
+          cat >"$root/abort-denied.json" <<'JSON'
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {"Effect":"Allow", "Action":["s3:ListBucket", "s3:ListBucketMultipartUploads"], "Resource":"arn:aws:s3:::chunks"},
+              {"Effect":"Allow", "Action":["s3:GetObject", "s3:PutObject"], "Resource":"arn:aws:s3:::chunks/integration/guarded-multipart/external-abort/*"}
+            ]
+          }
+          JSON
+          export RUSTYRED_S3_MULTIPART_NO_ABORT_KEY=rrabortdenied
+          export RUSTYRED_S3_MULTIPART_NO_ABORT_SECRET
+          RUSTYRED_S3_MULTIPART_NO_ABORT_SECRET=$(openssl rand -hex 24)
+          mc_admin() {
+            MC_HOST_fixture="http://$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY@${AWS_ENDPOINT_URL_S3#http://}" \
+              "$root/mc" --config-dir "$root/mc-config" admin "$@" > /dev/null 2>&1
+          }
+          mc_admin policy create fixture multipart-abort-denied "$root/abort-denied.json"
+          mc_admin user add fixture "$RUSTYRED_S3_MULTIPART_NO_ABORT_KEY" "$RUSTYRED_S3_MULTIPART_NO_ABORT_SECRET"
+          mc_admin policy attach fixture multipart-abort-denied --user "$RUSTYRED_S3_MULTIPART_NO_ABORT_KEY"
+          cargo test --locked -p rustyred-engine --test s3_multipart_cleanup -- --ignored --nocapture 2>&1 | tee "$root/cleanup.log"
+          cleanup_key=$(sed -n 's/^fixture_cleanup_multipart_key=//p' "$root/cleanup.log")
+          test -n "$cleanup_key"
+          uploads=$(active_uploads "$cleanup_key")
+          printf 'exact_cleanup_key_active_multipart_uploads=%s\n' "$uploads"
+          test "$uploads" = 0

@@ -95,6 +95,57 @@ Entries are strictly ordered by raw logical digest. The physical pack concatenat
 
 This profile admits up to 4,096 input chunks and 64 MiB per pack, including repeated inputs when enforcing the publisher's work budget. Identical duplicate inputs share one entry. The batch reader admits at most 64 chunk IDs and checks the entire requested byte budget before issuing a range request. A partial upload may leave unreferenced immutable objects. The manifest owner retains accepted objects and resolves publication separately.
 
+### Guarded multipart copy
+
+The opt-in native `history_object_store::S3GuardedMultipartPublisher` copies
+by the expected SHA-256 address. Pin the source size, strong ETag and optional
+version with `S3CompatibleChunkPublisher::pin_multipart_source`. Each source
+range requests that exact version and ETag and checks both in the response.
+The caller's byte budget and the 64 MiB History ceiling apply to the copy.
+Sequential five-MiB ranges use one part buffer at a time and verify the full
+digest before completing the destination upload.
+
+The completion client signs `If-None-Match: *` and accepts only a multipart
+completion request. The destination is verified by length and SHA-256 before
+issuing a `MultipartCopyReceipt`. `committed_version` comes from a successful
+completion and a subsequent verified read of that exact version, including when
+the current version holds identical bytes. A retry or uncertain completion can
+recover matching bytes as `AlreadyPresent` with content evidence only. Absence
+leaves the publication outcome unresolved. The catalog owner remains responsible
+for accepting the object into a catalog.
+
+Before initiating a new upload, the publisher requests authenticated multipart
+inventory for the exact destination key. It requests at most one entry and
+refuses pending, truncated or unverifiable inventory. Inventory, initiation
+and completion control responses are each capped at 16 KiB. Each initiation
+uses a single request. A lost initiation reply
+returns `InitiationUnresolved` and blocks new uploads in that publisher and its
+clones. The destination can still be checked for existing verified content.
+After owner loss a new publisher checks the same key's inventory before
+attempting an upload. A missing destination and even temporarily empty
+inventory cannot settle a request still in flight.
+
+A source or completion failure attempts to abort its exact upload. If the
+abort is unresolved, `CleanupUnresolved` returns a scope-bound upload handle
+and any independently verified content evidence. A publisher reopened for the
+same endpoint, bucket and prefix can retry `abort_upload` with that handle.
+When a task is canceled after initiation, its publisher retains the exact
+handle and holds new uploads until cleanup is confirmed. The next fresh attempt
+returns that handle. Losing the publisher or process can leave an invisible
+upload without a returned handle. The publisher leaves unknown uploads to the
+provider's finite stale multipart expiry or an authorized operator's exact-ID
+reconciliation.
+
+Admit this profile only with an exclusive admission owner for the entire
+prefix, a verified finite provider expiry for abandoned uploads, and qualified
+conditional completion, version reads and multipart inventory on the deployed
+account, region and origin. The owner must bound outstanding attempts across
+keys and reconcile an uncertain predecessor before resuming admission. The
+bounded list and initiation are distinct S3 requests, so independent publisher
+instances need coordination by that owner. The disposable MinIO fixture
+exercises exact-key inventory and abandoned upload expiry on an isolated
+server. This evidence applies to the tested MinIO profile.
+
 ## Legacy cold records
 
 The cold-store importer reads historical JSON objects and graph packs. The SHA-256-qualified files contain Zstandard records. The older flat files accept raw JSON or Zstandard. The reader caps each encoded record at 65 MiB and each decoded record and decoder window at 64 MiB, matching the native journal's chunk budgets. Legacy addresses and graph commitments are checked before importing a record. The original files remain available for rollback.

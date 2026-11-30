@@ -102,22 +102,15 @@ impl S3CompatibleChunkPublisher {
         secret_access_key: impl Into<String>,
         prefix: impl Into<String>,
     ) -> GraphStoreResult<Self> {
-        let endpoint = required(endpoint.into(), "S3 endpoint")?;
-        let region = required(region.into(), "S3 region")?;
-        let bucket = required(bucket.into(), "S3 bucket")?;
-        let access_key_id = required(access_key_id.into(), "S3 access key id")?;
-        let secret_access_key = required(secret_access_key.into(), "S3 secret access key")?;
+        let (builder, _) = path_style_builder(
+            endpoint.into(),
+            region.into(),
+            bucket.into(),
+            access_key_id.into(),
+            secret_access_key.into(),
+        )?;
         let prefix = canonical_prefix(prefix.into())?;
-        let store = AmazonS3Builder::new()
-            .with_endpoint(endpoint.clone())
-            .with_region(region)
-            .with_bucket_name(bucket)
-            .with_access_key_id(access_key_id)
-            .with_secret_access_key(secret_access_key)
-            .with_virtual_hosted_style_request(false)
-            .with_allow_http(endpoint.starts_with("http://"))
-            .build()
-            .map_err(object_store_error)?;
+        let store = builder.build().map_err(object_store_error)?;
         Ok(Self {
             store: Arc::new(store),
             prefix,
@@ -405,6 +398,29 @@ fn canonical_prefix(prefix: String) -> GraphStoreResult<String> {
     Ok(prefix)
 }
 
+fn path_style_builder(
+    endpoint: String,
+    region: String,
+    bucket: String,
+    access_key_id: String,
+    secret_access_key: String,
+) -> GraphStoreResult<(AmazonS3Builder, String)> {
+    let endpoint = required(endpoint, "S3 endpoint")?;
+    let region = required(region, "S3 region")?;
+    let bucket = required(bucket, "S3 bucket")?;
+    let access_key_id = required(access_key_id, "S3 access key id")?;
+    let secret_access_key = required(secret_access_key, "S3 secret access key")?;
+    let builder = AmazonS3Builder::new()
+        .with_allow_http(endpoint.starts_with("http://"))
+        .with_endpoint(endpoint)
+        .with_region(&region)
+        .with_bucket_name(bucket)
+        .with_access_key_id(access_key_id)
+        .with_secret_access_key(secret_access_key)
+        .with_virtual_hosted_style_request(false);
+    Ok((builder, region))
+}
+
 fn required(value: String, field: &str) -> GraphStoreResult<String> {
     if value.trim().is_empty() {
         Err(GraphStoreError::new(
@@ -448,3 +464,11 @@ mod tests;
 
 mod raw_pack;
 pub use raw_pack::RawPackIndex;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod multipart;
+#[cfg(not(target_arch = "wasm32"))]
+pub use multipart::{
+    MultipartCopyError, MultipartCopyReceipt, MultipartSourcePin, MultipartUploadHandle,
+    S3GuardedMultipartPublisher,
+};

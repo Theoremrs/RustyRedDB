@@ -101,6 +101,9 @@ harness = false
 # `theorem-oplog`'s fs2 gate.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fs2 = "0.4"
+quick-xml = { version = "0.38", features = ["serialize"] }
+tokio = { version = "1.47.1", features = ["sync"] }
+url = "2"
 
 # The browser composition reaches this crate through the PWA vector projection
 # (SPEC-THEOREMWEB-PWA-HTML-CANVAS-1.1 section 33), so two backends in its
