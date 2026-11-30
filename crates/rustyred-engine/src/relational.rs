@@ -9,7 +9,7 @@ use crate::access_method::{
     RowChangeKind, RowId, ScalarValue,
 };
 use crate::cold_fragments::{is_epistemic_column, HotColumnGroup};
-use crate::graph::capability::{GraphRead, GraphWrite};
+use crate::graph::capability::{matching_edge_ids, matching_node_ids, GraphRead, GraphWrite};
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::graph::in_memory::InMemoryGraphStore;
 use crate::graph::record::{EdgeRecord, NodeRecord};
@@ -96,18 +96,8 @@ impl<G: GraphRead> ResolvedRelation<'_, G> {
 
     pub fn row_ids(&self) -> Vec<RowId> {
         let mut row_ids = match self.source {
-            RelationSource::AllNodes => self
-                .graph
-                .live_node_records()
-                .into_iter()
-                .map(|node| node.id)
-                .collect(),
-            RelationSource::AllEdges => self
-                .graph
-                .live_edge_records()
-                .into_iter()
-                .map(|edge| edge.id)
-                .collect(),
+            RelationSource::AllNodes => matching_node_ids(self.graph, |_| true),
+            RelationSource::AllEdges => matching_edge_ids(self.graph, |_| true),
             RelationSource::Label(label) => self
                 .graph
                 .node_ids_for_label_folded(label)
@@ -267,6 +257,10 @@ impl<G: GraphRead> RelationalLens<G> {
     }
 
     fn rebuild_access_methods(&self) -> GraphStoreResult<()> {
+        if self.access_methods.methods().next().is_none() {
+            self.access_methods.mark_current(self.graph.graph_version());
+            return Ok(());
+        }
         let mut rows = Vec::new();
         for relation in self.relations() {
             rows.extend(relation.rows().map(|row| AccessMethodRow {
@@ -575,20 +569,105 @@ impl<G: GraphRead + GraphWrite> RelationalLens<G> {
 }
 
 fn discover_definitions(graph: &impl GraphRead) -> BTreeMap<RelationId, RelationDefinition> {
-    let nodes = graph.live_node_records();
-    let edges = graph.live_edge_records();
-    let label_relations = nodes
-        .iter()
-        .flat_map(|node| node.labels.iter())
-        .filter(|label| !is_reserved_relation_id(label))
-        .map(|label| normalize_relation_id(label))
-        .collect::<BTreeSet<_>>();
-    let edge_type_relations = edges
-        .iter()
-        .map(|edge| &edge.edge_type)
-        .filter(|edge_type| !is_reserved_relation_id(edge_type))
-        .map(|edge_type| normalize_relation_id(edge_type))
-        .collect::<BTreeSet<_>>();
+    let mut definitions = BTreeMap::from([
+        (
+            "nodes".to_string(),
+            RelationDefinition {
+                relation: "nodes".to_string(),
+                source: RelationSource::AllNodes,
+                columns: vec![
+                    column("id", true),
+                    column("label", true),
+                    column("content_hash", false),
+                ],
+            },
+        ),
+        (
+            "edges".to_string(),
+            RelationDefinition {
+                relation: "edges".to_string(),
+                source: RelationSource::AllEdges,
+                columns: vec![
+                    column("id", true),
+                    column("from_id", true),
+                    column("to_id", true),
+                    column("type", true),
+                ],
+            },
+        ),
+    ]);
+    let mut label_definitions = BTreeMap::new();
+    let mut edge_definitions = BTreeMap::new();
+    // Alias precedence follows the first appearance of each spelling.
+    let mut seen_labels = BTreeSet::new();
+    let mut labels = Vec::new();
+    let mut visit_node = |node: &NodeRecord| {
+        let columns = scalar_property_columns(&node.properties);
+        merge_definition_columns(
+            definitions.get_mut("nodes").unwrap(),
+            columns.iter().cloned(),
+        );
+        for label in node
+            .labels
+            .iter()
+            .filter(|label| !is_reserved_relation_id(label))
+        {
+            if seen_labels.insert(label.clone()) {
+                labels.push(label.clone());
+            }
+            let name = normalize_relation_id(label);
+            let definition =
+                label_definitions
+                    .entry(name.clone())
+                    .or_insert_with(|| RelationDefinition {
+                        relation: name.clone(),
+                        source: RelationSource::Label(name),
+                        columns: vec![
+                            column("id", true),
+                            column("label", true),
+                            column("content_hash", false),
+                        ],
+                    });
+            merge_definition_columns(definition, columns.iter().cloned());
+        }
+    };
+    if let Some(nodes) = graph.live_node_refs() {
+        nodes.for_each(visit_node);
+    } else {
+        graph.live_node_records().iter().for_each(&mut visit_node);
+    }
+
+    let mut visit_edge = |edge: &EdgeRecord| {
+        let columns = scalar_property_columns(&edge.properties);
+        merge_definition_columns(
+            definitions.get_mut("edges").unwrap(),
+            columns.iter().cloned(),
+        );
+        if !is_reserved_relation_id(&edge.edge_type) {
+            let name = normalize_relation_id(&edge.edge_type);
+            let definition =
+                edge_definitions
+                    .entry(name.clone())
+                    .or_insert_with(|| RelationDefinition {
+                        relation: name.clone(),
+                        source: RelationSource::EdgeType(name),
+                        columns: vec![
+                            column("id", true),
+                            column("from_id", true),
+                            column("to_id", true),
+                            column("type", true),
+                        ],
+                    });
+            merge_definition_columns(definition, columns);
+        }
+    };
+    if let Some(edges) = graph.live_edge_refs() {
+        edges.for_each(visit_edge);
+    } else {
+        graph.live_edge_records().iter().for_each(&mut visit_edge);
+    }
+    let label_relations: BTreeSet<_> = label_definitions.keys().cloned().collect();
+    let edge_type_relations: BTreeSet<_> = edge_definitions.keys().cloned().collect();
     let colliding_relations = label_relations
         .intersection(&edge_type_relations)
         .cloned()
@@ -618,123 +697,27 @@ fn discover_definitions(graph: &impl GraphRead) -> BTreeMap<RelationId, Relation
             ),
         );
     }
-    let mut definitions = BTreeMap::from([
-        (
-            "nodes".to_string(),
-            RelationDefinition {
-                relation: "nodes".to_string(),
-                source: RelationSource::AllNodes,
-                columns: vec![
-                    column("id", true),
-                    column("label", true),
-                    column("content_hash", false),
-                ],
-            },
-        ),
-        (
-            "edges".to_string(),
-            RelationDefinition {
-                relation: "edges".to_string(),
-                source: RelationSource::AllEdges,
-                columns: vec![
-                    column("id", true),
-                    column("from_id", true),
-                    column("to_id", true),
-                    column("type", true),
-                ],
-            },
-        ),
-    ]);
-    for node in &nodes {
-        let property_columns = scalar_property_columns(&node.properties);
-        if let Some(definition) = definitions.get_mut("nodes") {
-            merge_definition_columns(definition, property_columns.clone());
+    for (name, mut definition) in label_definitions {
+        if let Some(alias) = label_aliases.get(&name) {
+            definition.relation.clone_from(alias);
         }
-        for label in &node.labels {
-            if is_reserved_relation_id(label) {
-                continue;
-            }
-            let source_relation = normalize_relation_id(label);
-            let relation = label_aliases
-                .get(&source_relation)
-                .cloned()
-                .unwrap_or_else(|| source_relation.clone());
-            let definition =
-                definitions
-                    .entry(relation.clone())
-                    .or_insert_with(|| RelationDefinition {
-                        relation: relation.clone(),
-                        source: RelationSource::Label(source_relation.clone()),
-                        columns: vec![
-                            column("id", true),
-                            column("label", true),
-                            column("content_hash", false),
-                        ],
-                    });
-            merge_definition_columns(definition, property_columns.clone());
-        }
+        definitions.insert(definition.relation.clone(), definition);
     }
-    // CamelCase graph labels also expose snake_case SQL names
-    // (`DatasetVersion` → `dataset_version`) without changing the label set.
-    let snake_aliases = {
-        let mut aliases = Vec::new();
-        for node in &nodes {
-            for label in &node.labels {
-                if is_reserved_relation_id(label) {
-                    continue;
-                }
-                let source_relation = normalize_relation_id(label);
-                let primary = label_aliases
-                    .get(&source_relation)
-                    .cloned()
-                    .unwrap_or_else(|| source_relation.clone());
-                let snake = camel_label_to_snake(label);
-                if snake == primary
-                    || occupied_relations.contains(&snake)
-                    || definitions.contains_key(&snake)
-                {
-                    continue;
-                }
-                if let Some(definition) = definitions.get(&primary) {
-                    let mut alias = definition.clone();
-                    alias.relation = snake.clone();
-                    occupied_relations.insert(snake.clone());
-                    aliases.push((snake, alias));
-                }
-            }
+    for (name, mut definition) in edge_definitions {
+        if let Some(alias) = edge_type_aliases.get(&name) {
+            definition.relation.clone_from(alias);
         }
-        aliases
-    };
-    for (snake, alias) in snake_aliases {
-        definitions.entry(snake).or_insert(alias);
+        definitions.insert(definition.relation.clone(), definition);
     }
-    for edge in &edges {
-        let property_columns = scalar_property_columns(&edge.properties);
-        if let Some(definition) = definitions.get_mut("edges") {
-            merge_definition_columns(definition, property_columns.clone());
+    for label in labels {
+        let name = normalize_relation_id(&label);
+        let snake = camel_label_to_snake(&label);
+        if occupied_relations.insert(snake.clone()) {
+            let primary = label_aliases.get(&name).unwrap_or(&name);
+            let mut alias = definitions[primary].clone();
+            alias.relation = snake.clone();
+            definitions.insert(snake, alias);
         }
-        if is_reserved_relation_id(&edge.edge_type) {
-            continue;
-        }
-        let source_relation = normalize_relation_id(&edge.edge_type);
-        let relation = edge_type_aliases
-            .get(&source_relation)
-            .cloned()
-            .unwrap_or_else(|| source_relation.clone());
-        let definition =
-            definitions
-                .entry(relation.clone())
-                .or_insert_with(|| RelationDefinition {
-                    relation: relation.clone(),
-                    source: RelationSource::EdgeType(source_relation.clone()),
-                    columns: vec![
-                        column("id", true),
-                        column("from_id", true),
-                        column("to_id", true),
-                        column("type", true),
-                    ],
-                });
-        merge_definition_columns(definition, property_columns);
     }
     definitions
 }
@@ -832,7 +815,8 @@ fn scalar_property_columns(properties: &Value) -> Vec<ColumnId> {
         .into_iter()
         .flat_map(|map| map.iter())
         .filter(|(key, _)| !is_relational_metadata(key))
-        .filter_map(|(key, value)| ScalarValue::from_json(value).map(|_| key.clone()))
+        .filter(|(_, value)| value.is_string() || value.is_boolean() || value.as_f64().is_some())
+        .map(|(key, _)| key.clone())
         .collect()
 }
 

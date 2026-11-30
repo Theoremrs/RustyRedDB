@@ -2347,6 +2347,17 @@ impl GraphRead for InMemoryGraphStore {
         self.live_edges_snapshot()
     }
 
+    fn live_node_refs(&self) -> Option<Box<dyn Iterator<Item = &NodeRecord> + '_>> {
+        let now = now_ms();
+        Some(Box::new(self.nodes.values().filter(move |node| {
+            !node.tombstone && !node_is_expired(node, now)
+        })))
+    }
+
+    fn live_edge_refs(&self) -> Option<Box<dyn Iterator<Item = &EdgeRecord> + '_>> {
+        Some(Box::new(self.edges.values().filter(|edge| !edge.tombstone)))
+    }
+
     fn node_ids_for_label(&self, label: &str) -> Vec<String> {
         InMemoryGraphStore::node_ids_for_label(self, label)
     }
