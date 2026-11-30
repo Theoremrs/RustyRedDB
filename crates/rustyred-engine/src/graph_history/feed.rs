@@ -10,7 +10,8 @@ use crate::graph::record::{EdgeRecord, NodeRecord};
 use crate::hash::Hash;
 use crate::versioned_graph::{
     graph_payload_at_with_reader, graph_tree_entry_with_reader, graph_tree_range_with_reader,
-    GraphObjectKind, GraphPayloadRecord, GraphTreeEntry, ProllyReader,
+    CompiledGraphPack, GraphObjectKind, GraphPayloadRecord, GraphProllyTree, GraphTreeEntry,
+    ProllyReader,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -163,27 +164,29 @@ pub(crate) fn retained_graph_unavailable() -> GraphStoreError {
 pub(crate) fn read_retained_node(
     reader: &mut FeedReader<'_>,
     history: Option<Hash>,
-    mounted_head: GraphFeedPosition,
+    mounted_transaction: u64,
+    descriptors: Option<(&CompiledGraphPack, &GraphProllyTree)>,
     expected: Option<GraphFeedPosition>,
     id: &str,
 ) -> GraphStoreResult<(GraphFeedPosition, Option<NodeRecord>)> {
     let Some(history) = history else {
-        if mounted_head == GraphFeedPosition::GENESIS
-            && expected.is_none_or(|basis| basis == mounted_head)
+        if descriptors.is_none() && expected.is_none_or(|basis| basis == GraphFeedPosition::GENESIS)
         {
-            return Ok((mounted_head, None));
+            return Ok((GraphFeedPosition::GENESIS, None));
         }
         return Err(retained_graph_unavailable());
     };
     let root = StoredHistoryRoot::from_bytes(history, &fetch(reader, history)?)?.graph;
-    if Some(root.head_commit) != mounted_head.commit
-        || root.head_transaction > mounted_head.transaction
-    {
+    let (pack, payload_tree) =
+        descriptors.ok_or_else(|| invalid("graph history has no accepted graph descriptors"))?;
+    if root.head_commit != pack.commit.commit_hash || root.head_transaction > mounted_transaction {
         return Err(invalid("graph history head disagrees with accepted graph"));
     }
     let indexed_head = GraphFeedPosition {
         transaction: root.head_transaction,
-        ..mounted_head
+        commit: Some(root.head_commit),
+        logical_root: Some(pack.tree.root),
+        payload_root: Some(payload_tree.root),
     };
     let selected = expected.unwrap_or(indexed_head);
     let (Some(commit), Some(_), Some(_)) = (
@@ -218,6 +221,17 @@ pub(crate) fn read_retained_node(
             ));
         }
         return Err(retained_graph_unavailable());
+    }
+    if selected == indexed_head
+        && !entry.roots.matches_graph_descriptors(
+            pack.manifest.graph_version,
+            &pack.tree,
+            payload_tree,
+        )
+    {
+        return Err(invalid(
+            "retained head descriptors differ from the accepted graph",
+        ));
     }
     let transaction = graph_tree_entry_with_reader(
         reader,

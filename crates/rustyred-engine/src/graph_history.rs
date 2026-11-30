@@ -79,6 +79,19 @@ pub struct GraphRevisionRoots {
     pub ordered_designations: Vec<OrderedDesignation>,
 }
 
+impl GraphRevisionRoots {
+    pub(crate) fn matches_graph_descriptors(
+        &self,
+        graph_version: u64,
+        logical_tree: &GraphProllyTree,
+        payload_tree: &GraphProllyTree,
+    ) -> bool {
+        self.graph_version == graph_version
+            && self.logical_tree == *logical_tree
+            && self.payload_tree == *payload_tree
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GraphHistoryEntry {
