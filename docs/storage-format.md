@@ -25,3 +25,5 @@ Temporary lock state is the flock, not a second authoritative file. Do not copy 
 ## Legacy cold records
 
 The cold-store importer reads historical JSON objects and graph packs. The SHA-256-qualified files contain Zstandard records. The older flat files accept raw JSON or Zstandard. The reader caps each encoded record at 65 MiB and each decoded record and decoder window at 64 MiB, matching the native journal's chunk budgets. Legacy addresses and graph commitments are checked before importing a record. The original files remain available for rollback.
+
+A v1 pack restore admits up to 1,024 distinct packs and 128 MiB of decoded input across the tip and its ancestors. Shared ancestors count once. Once validation succeeds, the importer publishes the entire ancestry in one object-index catalog update. An operator can choose higher limits with `DiskObjectStore::with_legacy_pack_restore_budget`. That setting retains the per-record limits and the maximum parent depth of 256.
