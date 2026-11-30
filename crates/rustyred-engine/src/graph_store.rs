@@ -99,8 +99,6 @@ use crate::graph::vector_pin::{
 #[cfg(feature = "redis-store")]
 use crate::graph::verify::ExpectedIndexes;
 pub use crate::graph::verify::{GraphRebuildReport, VerifyProblem, VerifyReport};
-#[cfg(test)]
-use crate::vector_eval::VectorSearchBackend;
 
 pub use crate::graph::capability::{
     GraphAtomic, GraphRead, GraphResidency, GraphSnapshotSource, GraphStore, GraphTtl,
