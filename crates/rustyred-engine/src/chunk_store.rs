@@ -7,10 +7,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::time::Instant;
 
 use crate::graph::error::{GraphStoreError, GraphStoreResult};
 use crate::hash::Hash;
 use crate::versioned_graph::{DOMAIN_COMMIT, GRAPH_CHUNK_FORMAT_VERSION};
+
+mod pins;
+pub(crate) use pins::{retained_chunk_missing, validate_publication_key, ChunkPins};
 
 /// Canonical domain byte for a named-root catalog.
 pub const DOMAIN_ROOT_CATALOG: u8 = 5;
@@ -304,6 +308,36 @@ pub fn canonical_chunk_store_commit_hash(root: Hash, meta: &CommitMeta) -> Graph
     canonical_chunk_store_commit_preimage(root, meta).map(|bytes| Hash::of(&bytes))
 }
 
+/// Process-local token returned by a successful retained-chunk acquisition.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RetainedChunkPin(u64);
+
+impl RetainedChunkPin {
+    /// Allocate a process-local identifier for a backend's retained pin.
+    /// The identifier only confers access after the backend records it.
+    pub fn allocate() -> GraphStoreResult<Self> {
+        static NEXT_PIN: AtomicU64 = AtomicU64::new(1);
+        NEXT_PIN
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map(Self)
+            .map_err(|_| {
+                GraphStoreError::new(
+                    "chunk_store_retained_pin_ids_exhausted",
+                    "process has exhausted retained chunk pin identifiers",
+                )
+            })
+    }
+}
+
+fn retained_chunk_pins_unsupported() -> GraphStoreError {
+    GraphStoreError::new(
+        "chunk_store_retention_unsupported",
+        "backend does not support retained chunk pins",
+    )
+}
+
 /// Verified chunk storage with one committed named-root catalog.
 pub trait ChunkStore: Send + Sync {
     fn get(&self, addr: Hash) -> GraphStoreResult<Option<Arc<[u8]>>>;
@@ -463,6 +497,36 @@ pub trait ChunkStore: Send + Sync {
     fn unpin_in_flight(&self, address: Hash) -> GraphStoreResult<()> {
         let _ = address;
         Ok(())
+    }
+
+    /// Retain a present chunk in this store until a process-local monotonic
+    /// deadline. Ordinary publication pins have independent lifetimes.
+    fn retain_chunk_until(
+        &self,
+        _address: Hash,
+        _owner: &str,
+        _deadline: Instant,
+    ) -> GraphStoreResult<RetainedChunkPin> {
+        Err(retained_chunk_pins_unsupported())
+    }
+
+    /// Read a verified chunk under an active pin and a caller-provided byte cap.
+    fn read_retained_chunk(
+        &self,
+        _pin: RetainedChunkPin,
+        _owner: &str,
+        _max_bytes: usize,
+    ) -> GraphStoreResult<Arc<[u8]>> {
+        Err(retained_chunk_pins_unsupported())
+    }
+
+    /// Release this owner's pin. An already released or reclaimed pin is absent.
+    fn release_retained_chunk(
+        &self,
+        _pin: RetainedChunkPin,
+        _owner: &str,
+    ) -> GraphStoreResult<bool> {
+        Err(retained_chunk_pins_unsupported())
     }
 }
 
@@ -665,6 +729,28 @@ impl<S: ChunkStore + ?Sized> ChunkStore for ChunkPublicationWindow<S> {
     fn unpin_in_flight(&self, address: Hash) -> GraphStoreResult<()> {
         self.store.unpin_in_flight(address)
     }
+
+    fn retain_chunk_until(
+        &self,
+        address: Hash,
+        owner: &str,
+        deadline: Instant,
+    ) -> GraphStoreResult<RetainedChunkPin> {
+        self.store.retain_chunk_until(address, owner, deadline)
+    }
+
+    fn read_retained_chunk(
+        &self,
+        pin: RetainedChunkPin,
+        owner: &str,
+        max_bytes: usize,
+    ) -> GraphStoreResult<Arc<[u8]>> {
+        self.store.read_retained_chunk(pin, owner, max_bytes)
+    }
+
+    fn release_retained_chunk(&self, pin: RetainedChunkPin, owner: &str) -> GraphStoreResult<bool> {
+        self.store.release_retained_chunk(pin, owner)
+    }
 }
 
 fn publication_window_cleanup_error(
@@ -770,15 +856,7 @@ pub struct MemChunkStore {
 struct MemChunkStoreState {
     chunks: HashMap<Hash, Arc<[u8]>>,
     committed: Option<CommittedRoot>,
-    pending_pins: HashMap<Hash, usize>,
-    bound_pending_pins: HashMap<String, BoundPendingPin>,
-    claimed_pins: HashMap<Hash, usize>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct BoundPendingPin {
-    address: Hash,
-    count: usize,
+    pins: ChunkPins,
 }
 
 impl MemChunkStore {
@@ -798,40 +876,25 @@ impl MemChunkStore {
         Ok(read_state(&self.state)?.committed.clone())
     }
 
-    /// Current process-local in-flight reference count for one address.
+    /// Current ordinary in-flight reference count for one address.
     pub fn in_flight_pin_count(&self, address: Hash) -> GraphStoreResult<usize> {
-        let state = read_state(&self.state)?;
-        let pending =
-            pending_pin_count_in_state(&state.pending_pins, &state.bound_pending_pins, address)?;
-        pending
-            .checked_add(state.claimed_pins.get(&address).copied().unwrap_or(0))
-            .ok_or_else(pin_count_overflow)
+        read_state(&self.state)?.pins.ordinary_count(address)
     }
 
     pub fn pending_pin_count(&self, address: Hash) -> GraphStoreResult<usize> {
-        let state = read_state(&self.state)?;
-        pending_pin_count_in_state(&state.pending_pins, &state.bound_pending_pins, address)
+        read_state(&self.state)?.pins.pending_count(address)
     }
 
     pub fn anonymous_pending_pin_count(&self, address: Hash) -> GraphStoreResult<usize> {
-        Ok(read_state(&self.state)?
-            .pending_pins
-            .get(&address)
-            .copied()
-            .unwrap_or(0))
+        Ok(read_state(&self.state)?.pins.anonymous_count(address))
     }
 
     pub fn bound_pending_pin_count(&self, address: Hash) -> GraphStoreResult<usize> {
-        let state = read_state(&self.state)?;
-        bound_pending_pin_count_in_state(&state.bound_pending_pins, address)
+        read_state(&self.state)?.pins.bound_count(address)
     }
 
     pub fn claimed_pin_count(&self, address: Hash) -> GraphStoreResult<usize> {
-        Ok(read_state(&self.state)?
-            .claimed_pins
-            .get(&address)
-            .copied()
-            .unwrap_or(0))
+        Ok(read_state(&self.state)?.pins.claimed_count(address))
     }
 
     fn verified_chunk(
@@ -843,6 +906,24 @@ impl MemChunkStore {
         };
         ensure_address(address, &bytes)?;
         Ok(Some(bytes))
+    }
+
+    fn verified_chunk_bounded(
+        state: &MemChunkStoreState,
+        address: Hash,
+        max_bytes: usize,
+    ) -> GraphStoreResult<Option<Arc<[u8]>>> {
+        if state
+            .chunks
+            .get(&address)
+            .is_some_and(|bytes| bytes.len() > max_bytes)
+        {
+            return Err(GraphStoreError::new(
+                "chunk_read_bound_refused",
+                "chunk exceeds admitted read bytes",
+            ));
+        }
+        Self::verified_chunk(state, address)
     }
 
     fn catalog_from_state(
@@ -878,17 +959,7 @@ impl MemChunkStore {
 impl ChunkStore for MemChunkStore {
     fn get_bounded(&self, addr: Hash, max_bytes: usize) -> GraphStoreResult<Option<Arc<[u8]>>> {
         let state = read_state(&self.state)?;
-        if state
-            .chunks
-            .get(&addr)
-            .is_some_and(|bytes| bytes.len() > max_bytes)
-        {
-            return Err(GraphStoreError::new(
-                "chunk_read_bound_refused",
-                "chunk exceeds admitted read bytes",
-            ));
-        }
-        Self::verified_chunk(&state, addr)
+        Self::verified_chunk_bounded(&state, addr, max_bytes)
     }
 
     fn get(&self, addr: Hash) -> GraphStoreResult<Option<Arc<[u8]>>> {
@@ -982,50 +1053,18 @@ impl ChunkStore for MemChunkStore {
 
     fn pin_in_flight(&self, address: Hash) -> GraphStoreResult<()> {
         let mut state = self.state.write().map_err(|_| poisoned())?;
-        increment_pin_count(&mut state.pending_pins, address)?;
-        Ok(())
+        state.pins.pin_pending(address)
     }
 
     fn claim_in_flight(&self, address: Hash) -> GraphStoreResult<()> {
         let mut state = self.state.write().map_err(|_| poisoned())?;
-        increment_pin_count(&mut state.claimed_pins, address)?;
-        Ok(())
+        state.pins.claim(address)
     }
 
     fn bind_pending_in_flight(&self, address: Hash, publication_key: &str) -> GraphStoreResult<()> {
         validate_publication_key(publication_key)?;
         let mut state = self.state.write().map_err(|_| poisoned())?;
-        if let Some(bound) = state.bound_pending_pins.get(publication_key) {
-            if bound.address != address {
-                return Err(publication_key_address_conflict(
-                    publication_key,
-                    bound.address,
-                    address,
-                ));
-            }
-        }
-        if state.pending_pins.get(&address).copied().unwrap_or(0) == 0 {
-            return Err(pending_pin_missing(address, publication_key));
-        }
-        let incremented_count = state
-            .bound_pending_pins
-            .get(publication_key)
-            .map(|bound| bound.count.checked_add(1).ok_or_else(pin_count_overflow))
-            .transpose()?;
-        decrement_pin_count(&mut state.pending_pins, address, "pending")?;
-        if let Some(count) = incremented_count {
-            state
-                .bound_pending_pins
-                .get_mut(publication_key)
-                .expect("validated bound pending receipt")
-                .count = count;
-        } else {
-            state.bound_pending_pins.insert(
-                publication_key.to_string(),
-                BoundPendingPin { address, count: 1 },
-            );
-        }
-        Ok(())
+        state.pins.bind_pending(address, publication_key)
     }
 
     fn release_bound_pending_in_flight(
@@ -1035,19 +1074,47 @@ impl ChunkStore for MemChunkStore {
     ) -> GraphStoreResult<bool> {
         validate_publication_key(publication_key)?;
         let mut state = self.state.write().map_err(|_| poisoned())?;
-        release_bound_pending(&mut state.bound_pending_pins, address, publication_key)
+        state.pins.release_bound(address, publication_key)
     }
 
     fn release_claimed_in_flight(&self, address: Hash) -> GraphStoreResult<()> {
         let mut state = self.state.write().map_err(|_| poisoned())?;
-        decrement_pin_count(&mut state.claimed_pins, address, "claimed")?;
-        Ok(())
+        state.pins.release_claim(address)
     }
 
     fn unpin_in_flight(&self, address: Hash) -> GraphStoreResult<()> {
         let mut state = self.state.write().map_err(|_| poisoned())?;
-        decrement_pin_count(&mut state.pending_pins, address, "pending")?;
-        Ok(())
+        state.pins.unpin_pending(address)
+    }
+
+    fn retain_chunk_until(
+        &self,
+        address: Hash,
+        owner: &str,
+        deadline: Instant,
+    ) -> GraphStoreResult<RetainedChunkPin> {
+        let mut state = self.state.write().map_err(|_| poisoned())?;
+        if !state.chunks.contains_key(&address) {
+            return Err(retained_chunk_missing(address));
+        }
+        state.pins.retain(address, owner, deadline)
+    }
+
+    fn read_retained_chunk(
+        &self,
+        pin: RetainedChunkPin,
+        owner: &str,
+        max_bytes: usize,
+    ) -> GraphStoreResult<Arc<[u8]>> {
+        let state = read_state(&self.state)?;
+        let address = state.pins.retained_address(pin, owner)?;
+        Self::verified_chunk_bounded(&state, address, max_bytes)?
+            .ok_or_else(|| retained_chunk_missing(address))
+    }
+
+    fn release_retained_chunk(&self, pin: RetainedChunkPin, owner: &str) -> GraphStoreResult<bool> {
+        let mut state = self.state.write().map_err(|_| poisoned())?;
+        state.pins.release_retained(pin, owner)
     }
 }
 
@@ -1164,9 +1231,7 @@ impl ChunkStoreCompaction for MemChunkStore {
         // unpins, and reclamation. A pin may precede its raw write, so only
         // caller-declared reachable addresses are required to exist here.
         let mut keep = requested;
-        keep.extend(state.pending_pins.keys().copied());
-        keep.extend(state.bound_pending_pins.values().map(|bound| bound.address));
-        keep.extend(state.claimed_pins.keys().copied());
+        state.pins.preserve_for_compaction(&mut keep);
 
         if let Some(committed) = &state.committed {
             let catalog = Self::catalog_from_state(&state, committed.root)?;
@@ -1215,118 +1280,6 @@ pub(crate) fn compaction_root_changed(
             "committed catalog changed before compaction: expected {expected_catalog_root:?}, current {current_catalog_root:?}"
         ),
     )
-}
-
-fn pin_count_overflow() -> GraphStoreError {
-    GraphStoreError::new(
-        "chunk_store_pin_count_overflow",
-        "in-flight chunk pin reference count overflowed",
-    )
-}
-
-fn increment_pin_count(pins: &mut HashMap<Hash, usize>, address: Hash) -> GraphStoreResult<()> {
-    let count = pins.entry(address).or_insert(0);
-    *count = count.checked_add(1).ok_or_else(pin_count_overflow)?;
-    Ok(())
-}
-
-fn decrement_pin_count(
-    pins: &mut HashMap<Hash, usize>,
-    address: Hash,
-    state: &str,
-) -> GraphStoreResult<()> {
-    let count = pins.get_mut(&address).ok_or_else(|| {
-        GraphStoreError::new(
-            "chunk_store_pin_underflow",
-            format!("address {address} has no {state} in-flight pin to release"),
-        )
-    })?;
-    *count -= 1;
-    if *count == 0 {
-        pins.remove(&address);
-    }
-    Ok(())
-}
-
-fn pending_pin_count_in_state(
-    pending: &HashMap<Hash, usize>,
-    bound: &HashMap<String, BoundPendingPin>,
-    address: Hash,
-) -> GraphStoreResult<usize> {
-    pending
-        .get(&address)
-        .copied()
-        .unwrap_or(0)
-        .checked_add(bound_pending_pin_count_in_state(bound, address)?)
-        .ok_or_else(pin_count_overflow)
-}
-
-fn bound_pending_pin_count_in_state(
-    bound: &HashMap<String, BoundPendingPin>,
-    address: Hash,
-) -> GraphStoreResult<usize> {
-    bound
-        .values()
-        .filter(|candidate| candidate.address == address)
-        .try_fold(0_usize, |total, candidate| {
-            total
-                .checked_add(candidate.count)
-                .ok_or_else(pin_count_overflow)
-        })
-}
-
-fn validate_publication_key(publication_key: &str) -> GraphStoreResult<()> {
-    if publication_key.trim().is_empty() {
-        return Err(GraphStoreError::new(
-            "chunk_store_publication_key_invalid",
-            "in-flight publication key must be non-empty",
-        ));
-    }
-    Ok(())
-}
-
-fn pending_pin_missing(address: Hash, publication_key: &str) -> GraphStoreError {
-    GraphStoreError::new(
-        "chunk_store_pending_pin_missing",
-        format!("address {address} has no anonymous pending pin to bind as {publication_key:?}"),
-    )
-}
-
-fn publication_key_address_conflict(
-    publication_key: &str,
-    bound_address: Hash,
-    requested_address: Hash,
-) -> GraphStoreError {
-    GraphStoreError::new(
-        "chunk_store_publication_key_address_conflict",
-        format!(
-            "publication key {publication_key:?} is already bound to {bound_address}, not {requested_address}"
-        ),
-    )
-}
-
-fn release_bound_pending(
-    bound: &mut HashMap<String, BoundPendingPin>,
-    address: Hash,
-    publication_key: &str,
-) -> GraphStoreResult<bool> {
-    let Some(receipt) = bound.get_mut(publication_key) else {
-        return Ok(false);
-    };
-    if receipt.address != address {
-        return Err(GraphStoreError::new(
-            "chunk_store_pending_pin_address_mismatch",
-            format!(
-                "publication key {publication_key:?} is bound to {}, not {address}",
-                receipt.address
-            ),
-        ));
-    }
-    receipt.count -= 1;
-    if receipt.count == 0 {
-        bound.remove(publication_key);
-    }
-    Ok(true)
 }
 
 fn checked_u32(value: usize, field: &str) -> GraphStoreResult<u32> {
@@ -1484,6 +1437,69 @@ mod tests {
                 fail_next_release: AtomicBool::new(true),
             }
         }
+    }
+
+    #[test]
+    fn retained_chunk_pins_are_store_and_owner_scoped() {
+        use std::time::{Duration, Instant};
+
+        let first = MemChunkStore::new();
+        let other = MemChunkStore::new();
+        let unsupported = FailOnceReleaseStore::new();
+        let bytes = b"retained memory chunk";
+        let address = chunk_store_test_write(&first, bytes);
+        assert_eq!(chunk_store_test_write(&other, bytes), address);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            unsupported
+                .retain_chunk_until(address, "reader", deadline)
+                .unwrap_err()
+                .code,
+            "chunk_store_retention_unsupported"
+        );
+        assert_eq!(
+            first
+                .retain_chunk_until(address, " ", deadline)
+                .unwrap_err()
+                .code,
+            "chunk_store_retained_pin_owner_invalid"
+        );
+        assert_eq!(
+            first
+                .retain_chunk_until(address, "reader", Instant::now())
+                .unwrap_err()
+                .code,
+            "chunk_store_retained_pin_deadline_elapsed"
+        );
+        let pin = first
+            .retain_chunk_until(address, "reader", deadline)
+            .unwrap();
+        assert_eq!(
+            other
+                .read_retained_chunk(pin, "reader", bytes.len())
+                .unwrap_err()
+                .code,
+            "chunk_store_retained_pin_inactive"
+        );
+        assert_eq!(
+            first
+                .read_retained_chunk(pin, "other", bytes.len())
+                .unwrap_err()
+                .code,
+            "chunk_store_retained_pin_owner_mismatch"
+        );
+        first.compact_reachable(None, &[]).unwrap();
+        assert_eq!(
+            &*first
+                .clone()
+                .read_retained_chunk(pin, "reader", bytes.len())
+                .unwrap(),
+            bytes
+        );
+        assert!(first.release_retained_chunk(pin, "reader").unwrap());
+        assert!(!first.release_retained_chunk(pin, "reader").unwrap());
+        first.compact_reachable(None, &[]).unwrap();
+        assert!(first.get(address).unwrap().is_none());
     }
 
     impl ChunkStore for FailOnceReleaseStore {
