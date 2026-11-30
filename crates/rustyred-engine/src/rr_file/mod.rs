@@ -46,12 +46,12 @@ impl crate::journal::CallerWriteClaim for RrWriteLock {
         RrWriteLock::adopt_replacement(self, replacement)
     }
 
-    fn publish_committed(&self) {
-        RrWriteLock::publish_committed(self);
+    fn publish_committed(&self) -> GraphStoreResult<()> {
+        RrWriteLock::publish_committed(self)
     }
 
-    fn publish_failed(&self) {
-        RrWriteLock::publish_failed(self);
+    fn publish_failed(&self) -> GraphStoreResult<()> {
+        RrWriteLock::publish_failed(self)
     }
 }
 
@@ -104,7 +104,7 @@ impl RustyRed {
         let mut claim = lock::claim_new(&path, device)?;
 
         let header = match RrHeader::new(mint_database_id()).and_then(|header| {
-            write_new_header(claim.database_mut(), &path, &header).map(|()| header)
+            write_new_header(claim.database_mut()?, &path, &header).map(|()| header)
         }) {
             Ok(header) => header,
             Err(error) => {
