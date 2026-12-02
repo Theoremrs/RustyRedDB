@@ -181,3 +181,143 @@ fn reopened_query_reads_the_new_revision_while_a_cold_value_retains_the_old_one(
     );
     assert_eq!(first.basis(), &first_basis);
 }
+
+#[test]
+fn selective_filter_over_candidate_budget_does_not_report_empty_untruncated() {
+    use rustyred::{ErrorKind, GraphMutation, GraphMutationBatch};
+
+    let mut db = Database::in_memory();
+    let batch = GraphMutationBatch::new((0..=10_001usize).map(|rank| {
+        GraphMutation::NodeUpsert(NodeRecord::new(
+            format!("item-{rank:05}"),
+            ["Item"],
+            json!({ "rank": rank }),
+        ))
+    }));
+    db.mutate(batch).unwrap();
+    let params = BTreeMap::new();
+
+    for query in [
+        "MATCH (n:Item) WHERE n.rank > 10000 RETURN n.rank",
+        "MATCH (n:Item) WHERE n.rank > 10000 RETURN count(n) AS total, sum(n.rank) AS sum",
+        "MATCH (n:Item) WHERE n.rank >= 9998 RETURN n.rank ORDER BY n.rank DESC",
+    ] {
+        let err = db.query(query, &params).expect_err(&format!(
+            "over-budget selective filter `{query}` must refuse incomplete coverage instead of returning empty + untruncated"
+        ));
+        assert_eq!(err.kind, ErrorKind::Query, "query: {query}");
+        assert_eq!(err.code, "exactness_budget_exceeded", "query: {query}");
+    }
+
+    let complete_projection = db
+        .query_with_limit(
+            "MATCH (n:Item) WHERE n.rank > 10000 RETURN n.rank",
+            &params,
+            10_002,
+        )
+        .unwrap();
+    assert_eq!(complete_projection.rows, vec![vec![json!(10_001)]]);
+    assert!(!complete_projection.truncated);
+
+    let complete_aggregate = db
+        .query_with_limit(
+            "MATCH (n:Item) WHERE n.rank > 10000 RETURN count(n) AS total, sum(n.rank) AS sum",
+            &params,
+            10_002,
+        )
+        .unwrap();
+    assert_eq!(complete_aggregate.rows, vec![vec![json!(1), json!(10_001)]]);
+    assert!(!complete_aggregate.truncated);
+
+    let complete_ordered = db
+        .query_with_limit(
+            "MATCH (n:Item) WHERE n.rank >= 9999 RETURN n.rank ORDER BY n.rank DESC",
+            &params,
+            10_002,
+        )
+        .unwrap();
+    assert_eq!(
+        complete_ordered.rows,
+        vec![vec![json!(10_001)], vec![json!(10_000)], vec![json!(9_999)]]
+    );
+    assert!(!complete_ordered.truncated);
+}
+
+#[test]
+fn selective_filter_budget_boundary_preserves_borrowed_zero_copy() {
+    use rustyred::{ErrorKind, GraphMutation, GraphMutationBatch};
+
+    let mut db = Database::in_memory();
+    let batch = GraphMutationBatch::new((0..10_000usize).map(|rank| {
+        let props = if matches!(rank, 0 | 5_000 | 9_998 | 9_999) {
+            json!({ "rank": rank, "description": "x".repeat(BODY_BYTES) })
+        } else {
+            json!({ "rank": rank })
+        };
+        GraphMutation::NodeUpsert(NodeRecord::new(format!("item-{rank:05}"), ["Item"], props))
+    }));
+    db.mutate(batch).unwrap();
+    let params = BTreeMap::new();
+
+    // Exactly at budget (10,000 candidates): complete, exact, and zero >=256 KiB copies.
+    let (projection, allocations) = measure(|| {
+        db.query("MATCH (n:Item) WHERE n.rank > 9998 RETURN n.rank", &params)
+            .unwrap()
+    });
+    assert_eq!(projection.rows, vec![vec![json!(9_999)]]);
+    assert!(!projection.truncated);
+    assert_eq!(allocations, 0, "at-budget projection copied descriptions");
+
+    let (empty, allocations) = measure(|| {
+        db.query("MATCH (n:Item) WHERE n.rank > 10000 RETURN n.rank", &params)
+            .unwrap()
+    });
+    assert!(empty.rows.is_empty());
+    assert!(!empty.truncated);
+    assert_eq!(allocations, 0, "at-budget empty filter copied descriptions");
+
+    let (aggregate, allocations) = measure(|| {
+        db.query(
+            "MATCH (n:Item) WHERE n.rank >= 9998 RETURN count(n) AS total, sum(n.rank) AS sum",
+            &params,
+        )
+        .unwrap()
+    });
+    assert_eq!(aggregate.rows, vec![vec![json!(2), json!(19_997)]]);
+    assert!(!aggregate.truncated);
+    assert_eq!(allocations, 0, "at-budget aggregate copied descriptions");
+
+    let (ordered, allocations) = measure(|| {
+        db.query(
+            "MATCH (n:Item) WHERE n.rank >= 9998 RETURN n.rank ORDER BY n.rank DESC",
+            &params,
+        )
+        .unwrap()
+    });
+    assert_eq!(ordered.rows, vec![vec![json!(9_999)], vec![json!(9_998)]]);
+    assert!(!ordered.truncated);
+    assert_eq!(allocations, 0, "at-budget ordering copied descriptions");
+
+    // One beyond budget (10,001 candidates): refuses without copying unselected descriptions.
+    db.upsert_node(NodeRecord::new(
+        "item-10000",
+        ["Item"],
+        json!({ "rank": 10_000, "description": "x".repeat(BODY_BYTES) }),
+    ))
+    .unwrap();
+    for query in [
+        "MATCH (n:Item) WHERE n.rank > 9999 RETURN n.rank",
+        "MATCH (n:Item) WHERE n.rank > 10000 RETURN n.rank",
+        "MATCH (n:Item) WHERE n.rank >= 9999 RETURN count(n) AS total, sum(n.rank) AS sum",
+        "MATCH (n:Item) WHERE n.rank >= 9999 RETURN n.rank ORDER BY n.rank DESC",
+    ] {
+        let (outcome, allocations) = measure(|| db.query(query, &params));
+        let err = outcome.expect_err(&format!("one-beyond-budget `{query}` must refuse"));
+        assert_eq!(err.kind, ErrorKind::Query, "query: {query}");
+        assert_eq!(err.code, "exactness_budget_exceeded", "query: {query}");
+        assert_eq!(
+            allocations, 0,
+            "one-beyond-budget `{query}` copied unselected descriptions"
+        );
+    }
+}

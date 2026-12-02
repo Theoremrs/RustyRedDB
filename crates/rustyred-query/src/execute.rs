@@ -186,15 +186,20 @@ pub fn execute_read<G: CypherGraph>(
         CypherPattern::EdgeChain(chain) => execute_chain(store, parsed, chain, budget)?,
         CypherPattern::EdgeVarLength(var) => execute_var_length(store, parsed, var, budget)?,
     };
-    let scan_truncated = bindings.len() >= budget;
-    if needs_full_set && scan_truncated {
-        return Err(CypherError::invalid(
-            "exactness_budget_exceeded",
-            format!(
-                "query requires more than {} matched rows for an exact result",
-                budget.saturating_sub(1)
-            ),
-        ));
+    let scan_truncated = meta.coverage != ScanCoverage::Complete;
+    if let ScanCoverage::Incomplete(reason) = meta.coverage {
+        if needs_full_set {
+            let limit = budget.saturating_sub(1);
+            let message = match reason {
+                IncompleteReason::MatchBudgetExceeded => {
+                    format!("query requires more than {limit} matched rows for an exact result")
+                }
+                IncompleteReason::CandidateBudgetExceeded => format!(
+                    "query requires scanning more than {limit} candidate nodes for an exact result"
+                ),
+            };
+            return Err(CypherError::invalid("exactness_budget_exceeded", message));
+        }
     }
     let mut named = shape_bindings(parsed, &bindings)?;
     if parsed.distinct {
@@ -250,7 +255,31 @@ fn needs_wide_scan(parsed: &ParsedCypher) -> bool {
         || !parsed.order_by.is_empty()
         || parsed.with_clause.is_some()
         || returns_have_aggregate(&parsed.returns)
-        || (parsed.where_expr.is_some() && parsed.eq_filter().is_none())
+        || has_residual_where(parsed)
+}
+
+fn has_residual_where(parsed: &ParsedCypher) -> bool {
+    if parsed.where_expr.is_none() {
+        return false;
+    }
+    let Some(filter) = parsed.eq_filter() else {
+        return true;
+    };
+    let anchor = match &parsed.pattern {
+        CypherPattern::Node(node) => node,
+        CypherPattern::Edge(edge) => &edge.left,
+        CypherPattern::EdgeChain(chain) => &chain.start,
+        CypherPattern::EdgeVarLength(var) => &var.from,
+    };
+    !eq_filter_pushed_to(anchor, &filter)
+}
+
+fn eq_filter_pushed_to(node: &NodePattern, filter: &PropertyFilter) -> bool {
+    filter.binding == node.binding
+        && node
+            .properties
+            .get(&filter.key)
+            .is_none_or(|value| value == &filter.value)
 }
 
 fn match_budget(parsed: &ParsedCypher, cap: usize) -> usize {
@@ -506,6 +535,51 @@ fn field_value(binding: &Binding<'_>, name: &str, key: Option<&str>) -> Value {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanCoverage {
+    Complete,
+    Incomplete(IncompleteReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IncompleteReason {
+    CandidateBudgetExceeded,
+    MatchBudgetExceeded,
+}
+
+fn scan_coverage(
+    accepted_bindings: usize,
+    budget: usize,
+    candidate_budget_hit: bool,
+) -> ScanCoverage {
+    if accepted_bindings >= budget {
+        ScanCoverage::Incomplete(IncompleteReason::MatchBudgetExceeded)
+    } else if candidate_budget_hit {
+        ScanCoverage::Incomplete(IncompleteReason::CandidateBudgetExceeded)
+    } else {
+        ScanCoverage::Complete
+    }
+}
+
+struct SeedCandidates {
+    nodes: Vec<NodeRecord>,
+    budget_hit: bool,
+}
+
+fn load_seed_nodes<G: CypherGraph>(
+    store: &G,
+    pattern: &NodePattern,
+    filter: Option<&PropertyFilter>,
+    budget: usize,
+) -> Result<SeedCandidates, CypherError> {
+    let query = node_query_for(pattern, filter, budget);
+    let candidate_limit = query.limit.unwrap_or(budget).max(1);
+    let mut nodes = store.query_nodes(query)?;
+    let budget_hit = nodes.len() >= candidate_limit;
+    nodes.truncate(candidate_limit);
+    Ok(SeedCandidates { nodes, budget_hit })
+}
+
 struct ExecMeta {
     shape_key: String,
     decision: Option<PlannerSteeringDecision>,
@@ -515,6 +589,7 @@ struct ExecMeta {
     seed_count: usize,
     edges_touched: usize,
     plan_operation: String,
+    coverage: ScanCoverage,
 }
 
 fn execute_node<'a, G: CypherGraph>(
@@ -525,6 +600,7 @@ fn execute_node<'a, G: CypherGraph>(
 ) -> Result<(Vec<Binding<'a>>, ExecMeta), CypherError> {
     let filter = parsed.eq_filter();
     let query = node_query_for(node, filter.as_ref(), budget);
+    let candidate_limit = query.limit.unwrap_or(budget).max(1);
     let nodes: Box<dyn Iterator<Item = Cow<'a, NodeRecord>> + 'a> =
         if let Some(nodes) = store.matching_node_refs(&query) {
             Box::new(nodes.map(Cow::Borrowed))
@@ -532,8 +608,10 @@ fn execute_node<'a, G: CypherGraph>(
             Box::new(store.query_nodes(query)?.into_iter().map(Cow::Owned))
         };
     let mut bindings = Vec::new();
-    let mut seed_count = 0;
-    for record in nodes {
+    let mut seed_count = 0usize;
+    let mut candidates_seen = 0usize;
+    for record in nodes.take(candidate_limit) {
+        candidates_seen += 1;
         if !node_matches_pattern(&record, node.label.as_deref(), &node.properties)
             || filter
                 .as_ref()
@@ -551,6 +629,7 @@ fn execute_node<'a, G: CypherGraph>(
             bindings.push(binding);
         }
     }
+    let coverage = scan_coverage(bindings.len(), budget, candidates_seen >= candidate_limit);
     Ok((
         bindings,
         ExecMeta {
@@ -566,6 +645,7 @@ fn execute_node<'a, G: CypherGraph>(
             } else {
                 "node_scan".into()
             },
+            coverage,
         },
     ))
 }
@@ -612,7 +692,7 @@ fn execute_edge<G: CypherGraph>(
         .map(|item| item.selected_candidate_id.clone())
         .unwrap_or_else(|| native.clone());
     let expand_right = selected == planner::PLAN_CANDIDATE_EXPAND_RIGHT_IN;
-    let (named, seed_count, edges_touched) = if expand_right {
+    let (named, seed_count, edges_touched, coverage) = if expand_right {
         expand_edge(store, parsed, edge, true, cap)?
     } else {
         expand_edge(store, parsed, edge, false, cap)?
@@ -636,6 +716,7 @@ fn execute_edge<G: CypherGraph>(
             } else {
                 "node_index_seek_expand_out".into()
             },
+            coverage,
         },
     ))
 }
@@ -646,7 +727,7 @@ fn expand_edge<G: CypherGraph>(
     edge: &EdgePattern,
     from_right: bool,
     cap: usize,
-) -> Result<(Vec<Binding<'static>>, usize, usize), CypherError> {
+) -> Result<(Vec<Binding<'static>>, usize, usize, ScanCoverage), CypherError> {
     let (seed_pat, target_pat, dirs) = if from_right {
         (
             &edge.right,
@@ -659,10 +740,10 @@ fn expand_edge<G: CypherGraph>(
     let seed_filter = parsed
         .eq_filter()
         .filter(|filter| filter.binding == seed_pat.binding);
-    let seeds = store.query_nodes(node_query_for(seed_pat, seed_filter.as_ref(), cap))?;
+    let seeds = load_seed_nodes(store, seed_pat, seed_filter.as_ref(), cap)?;
     let mut named = Vec::new();
     let mut edges_touched = 0usize;
-    for seed in &seeds {
+    for seed in &seeds.nodes {
         if !node_matches_pattern(seed, seed_pat.label.as_deref(), &seed_pat.properties) {
             continue;
         }
@@ -719,12 +800,14 @@ fn expand_edge<G: CypherGraph>(
                 }
                 named.push(binding);
                 if named.len() >= cap {
-                    return Ok((named, seeds.len(), edges_touched));
+                    let coverage = scan_coverage(named.len(), cap, seeds.budget_hit);
+                    return Ok((named, seeds.nodes.len(), edges_touched, coverage));
                 }
             }
         }
     }
-    Ok((named, seeds.len(), edges_touched))
+    let coverage = scan_coverage(named.len(), cap, seeds.budget_hit);
+    Ok((named, seeds.nodes.len(), edges_touched, coverage))
 }
 
 fn execute_chain<G: CypherGraph>(
@@ -736,10 +819,10 @@ fn execute_chain<G: CypherGraph>(
     let seed_filter = parsed
         .eq_filter()
         .filter(|filter| filter.binding == chain.start.binding);
-    let seeds = store.query_nodes(node_query_for(&chain.start, seed_filter.as_ref(), cap))?;
+    let seeds = load_seed_nodes(store, &chain.start, seed_filter.as_ref(), cap)?;
     let mut named = Vec::new();
     let mut edges_touched = 0usize;
-    for seed in &seeds {
+    for seed in &seeds.nodes {
         if !node_matches_pattern(seed, chain.start.label.as_deref(), &chain.start.properties) {
             continue;
         }
@@ -767,6 +850,7 @@ fn execute_chain<G: CypherGraph>(
             break;
         }
     }
+    let coverage = scan_coverage(named.len(), cap, seeds.budget_hit);
     Ok((
         named,
         ExecMeta {
@@ -775,9 +859,10 @@ fn execute_chain<G: CypherGraph>(
             selected: "chain_expand".into(),
             native: "chain_expand".into(),
             cost: edges_touched as f64,
-            seed_count: seeds.len(),
+            seed_count: seeds.nodes.len(),
             edges_touched,
             plan_operation: "chain_expand".into(),
+            coverage,
         },
     ))
 }
@@ -866,10 +951,10 @@ fn execute_var_length<G: CypherGraph>(
     let seed_filter = parsed
         .eq_filter()
         .filter(|filter| filter.binding == var.from.binding);
-    let seeds = store.query_nodes(node_query_for(&var.from, seed_filter.as_ref(), cap))?;
+    let seeds = load_seed_nodes(store, &var.from, seed_filter.as_ref(), cap)?;
     let mut named = Vec::new();
     let mut edges_touched = 0usize;
-    for seed in &seeds {
+    for seed in &seeds.nodes {
         if !node_matches_pattern(seed, var.from.label.as_deref(), &var.from.properties) {
             continue;
         }
@@ -910,6 +995,7 @@ fn execute_var_length<G: CypherGraph>(
             break;
         }
     }
+    let coverage = scan_coverage(named.len(), cap, seeds.budget_hit);
     Ok((
         named,
         ExecMeta {
@@ -918,9 +1004,10 @@ fn execute_var_length<G: CypherGraph>(
             selected: "variable_length_expand".into(),
             native: "variable_length_expand".into(),
             cost: edges_touched as f64,
-            seed_count: seeds.len(),
+            seed_count: seeds.nodes.len(),
             edges_touched,
             plan_operation: "variable_length_expand".into(),
+            coverage,
         },
     ))
 }
@@ -1289,34 +1376,58 @@ mod tests {
         execute_read(store, &parsed, None, 200).unwrap()
     }
 
-    #[test]
-    fn owned_query_adapter_preserves_filtering_and_row_budget() {
-        struct OwnedOnly(InMemoryGraphStore);
+    struct OwnedOnly<'a>(&'a InMemoryGraphStore);
 
-        impl CypherGraph for OwnedOnly {
-            fn get_node(&self, id: &str) -> Result<Option<NodeRecord>, GraphStoreError> {
-                Ok(self.0.get_node(id).cloned())
-            }
-
-            fn query_nodes(&self, query: NodeQuery) -> Result<Vec<NodeRecord>, GraphStoreError> {
-                Ok(self.0.query_nodes(query))
-            }
-
-            fn neighbors(&self, query: NeighborQuery) -> Result<Vec<NeighborHit>, GraphStoreError> {
-                Ok(self.0.neighbors(query))
-            }
-
-            fn graph_version(&self) -> Result<u64, GraphStoreError> {
-                Ok(self.0.stats().version)
-            }
+    impl CypherGraph for OwnedOnly<'_> {
+        fn get_node(&self, id: &str) -> Result<Option<NodeRecord>, GraphStoreError> {
+            Ok(self.0.get_node(id).cloned())
         }
 
-        let parsed = parse_cypher_pest(
+        fn query_nodes(&self, query: NodeQuery) -> Result<Vec<NodeRecord>, GraphStoreError> {
+            Ok(self.0.query_nodes(query))
+        }
+
+        fn neighbors(&self, query: NeighborQuery) -> Result<Vec<NeighborHit>, GraphStoreError> {
+            Ok(self.0.neighbors(query))
+        }
+
+        fn graph_version(&self) -> Result<u64, GraphStoreError> {
+            Ok(self.0.stats().version)
+        }
+    }
+
+    fn item_store(count: usize) -> InMemoryGraphStore {
+        let mut store = InMemoryGraphStore::new();
+        for rank in 0..count {
+            store
+                .upsert_node(NodeRecord::new(
+                    format!("item-{rank:05}"),
+                    ["Item"],
+                    json!({ "rank": rank }),
+                ))
+                .unwrap();
+        }
+        store
+    }
+
+    fn execute_with_cap<G: CypherGraph>(
+        store: &G,
+        query: &str,
+        row_cap: usize,
+    ) -> Result<ReadOutcome, CypherError> {
+        let parsed = parse_cypher_pest(query, &BTreeMap::new()).unwrap();
+        execute_read(store, &parsed, None, row_cap)
+    }
+
+    #[test]
+    fn owned_query_adapter_preserves_filtering_and_row_budget() {
+        let store = fixture();
+        let out = execute_with_cap(
+            &OwnedOnly(&store),
             "MATCH (n:Person) WHERE n.n > 1 RETURN n.name",
-            &BTreeMap::new(),
+            1,
         )
         .unwrap();
-        let out = execute_read(&OwnedOnly(fixture()), &parsed, None, 1).unwrap();
         assert_eq!(out.rows, vec![vec![json!("Grace")]]);
         assert_eq!(out.seed_count, 3);
         assert_eq!(out.total_available, 2);
@@ -1466,5 +1577,220 @@ mod tests {
             "MATCH p = (a:Person {name: 'Ada'})-[:KNOWS*1..1]->(b:Person) RETURN relationships(p)",
         );
         assert_eq!(out.rows[0][0], json!(["e1"]));
+    }
+
+    fn assert_complete_selective_queries<G: CypherGraph>(
+        store: &G,
+        max_rank: usize,
+        row_cap: usize,
+    ) {
+        let projection = execute_with_cap(
+            store,
+            &format!(
+                "MATCH (n:Item) WHERE n.rank > {} RETURN n.rank",
+                max_rank - 1
+            ),
+            row_cap,
+        )
+        .unwrap();
+        assert_eq!(projection.rows, vec![vec![json!(max_rank)]]);
+        assert!(!projection.truncated);
+        assert_eq!(projection.total_available, 1);
+
+        let empty = execute_with_cap(
+            store,
+            &format!("MATCH (n:Item) WHERE n.rank > {} RETURN n.rank", max_rank),
+            row_cap,
+        )
+        .unwrap();
+        assert!(empty.rows.is_empty());
+        assert!(!empty.truncated);
+        assert_eq!(empty.total_available, 0);
+
+        let aggregate = execute_with_cap(
+            store,
+            &format!(
+                "MATCH (n:Item) WHERE n.rank >= {} RETURN count(n) AS total, sum(n.rank) AS sum",
+                max_rank - 1
+            ),
+            row_cap,
+        )
+        .unwrap();
+        assert_eq!(
+            aggregate.rows,
+            vec![vec![json!(2), json!(max_rank + (max_rank - 1))]]
+        );
+        assert!(!aggregate.truncated);
+
+        let ordered = execute_with_cap(
+            store,
+            &format!(
+                "MATCH (n:Item) WHERE n.rank >= {} RETURN n.rank ORDER BY n.rank DESC",
+                max_rank - 1
+            ),
+            row_cap,
+        )
+        .unwrap();
+        assert_eq!(
+            ordered.rows,
+            vec![vec![json!(max_rank)], vec![json!(max_rank - 1)]]
+        );
+        assert!(!ordered.truncated);
+    }
+
+    fn assert_over_budget_selective_queries_refuse<G: CypherGraph>(
+        store: &G,
+        threshold: usize,
+        row_cap: usize,
+    ) {
+        for query in [
+            format!("MATCH (n:Item) WHERE n.rank > {threshold} RETURN n.rank"),
+            format!(
+                "MATCH (n:Item) WHERE n.rank > {threshold} RETURN count(n) AS total, sum(n.rank) AS sum"
+            ),
+            format!(
+                "MATCH (n:Item) WHERE n.rank >= {} RETURN n.rank ORDER BY n.rank DESC",
+                threshold.saturating_sub(2)
+            ),
+        ] {
+            let err = execute_with_cap(store, &query, row_cap)
+                .expect_err(&format!("expected exactness refusal for `{query}`"));
+            assert_eq!(err.code, "exactness_budget_exceeded", "query: {query}");
+        }
+    }
+
+    #[test]
+    fn selective_query_within_budget_reports_complete_for_borrowed_and_owned_adapters() {
+        let store = item_store(200);
+        assert_complete_selective_queries(&store, 199, 50);
+        assert_complete_selective_queries(&OwnedOnly(&store), 199, 50);
+    }
+
+    #[test]
+    fn selective_query_at_and_beyond_candidate_budget_for_borrowed_and_owned_adapters() {
+        // Exactly at the reviewed 10,000-candidate exactness budget (ranks 0..=9999).
+        let mut store = item_store(10_000);
+        assert_complete_selective_queries(&store, 9_999, 1_000);
+        assert_complete_selective_queries(&OwnedOnly(&store), 9_999, 1_000);
+
+        // One beyond budget (10,001 items, ranks 0..=10000).
+        store
+            .upsert_node(NodeRecord::new(
+                "item-10000",
+                ["Item"],
+                json!({ "rank": 10_000 }),
+            ))
+            .unwrap();
+        assert_over_budget_selective_queries_refuse(&store, 9_999, 1_000);
+        assert_over_budget_selective_queries_refuse(&OwnedOnly(&store), 9_999, 1_000);
+        assert_over_budget_selective_queries_refuse(&store, 10_000, 1_000);
+        assert_over_budget_selective_queries_refuse(&OwnedOnly(&store), 10_000, 1_000);
+
+        // Over budget (10,002 items, ranks 0..=10001): matches the RC-04 repro shape.
+        store
+            .upsert_node(NodeRecord::new(
+                "item-10001",
+                ["Item"],
+                json!({ "rank": 10_001 }),
+            ))
+            .unwrap();
+        assert_over_budget_selective_queries_refuse(&store, 10_000, 1_000);
+        assert_over_budget_selective_queries_refuse(&OwnedOnly(&store), 10_000, 1_000);
+
+        // Raising row_cap to cover the candidate set restores proven completeness.
+        assert_complete_selective_queries(&store, 10_001, 10_002);
+        assert_complete_selective_queries(&OwnedOnly(&store), 10_001, 10_002);
+    }
+
+    #[test]
+    fn edge_chain_and_var_length_track_seed_candidate_exhaustion() {
+        let mut store = item_store(20);
+        store
+            .upsert_edge(EdgeRecord::new(
+                "rel-1",
+                "item-00019",
+                "REL",
+                "item-00018",
+                json!({}),
+            ))
+            .unwrap();
+        store
+            .upsert_edge(EdgeRecord::new(
+                "rel-2",
+                "item-00018",
+                "REL",
+                "item-00017",
+                json!({}),
+            ))
+            .unwrap();
+
+        for query in [
+            "MATCH (a:Item)-[:REL]->(b:Item) RETURN a.rank, b.rank",
+            "MATCH (a:Item)-[:REL]->(b:Item)-[:REL]->(c:Item) RETURN a.rank, c.rank",
+            "MATCH (a:Item)-[:REL*1..2]->(b:Item) RETURN a.rank, b.rank",
+        ] {
+            let truncated_out = execute_with_cap(&store, query, 5).unwrap();
+            assert!(truncated_out.rows.is_empty(), "query: {query}");
+            assert!(
+                truncated_out.truncated,
+                "seed-capped pattern query must not report empty + untruncated: {query}"
+            );
+
+            let complete_out = execute_with_cap(&store, query, 20).unwrap();
+            assert!(!complete_out.rows.is_empty(), "query: {query}");
+            assert!(!complete_out.truncated, "query: {query}");
+        }
+
+        // Non-anchor equality WHERE on an edge target uses wide-scan exactness semantics.
+        let target_eq = execute_with_cap(
+            &store,
+            "MATCH (a:Item)-[:REL]->(b:Item) WHERE b.rank = 18 RETURN a.rank",
+            5,
+        )
+        .unwrap();
+        assert_eq!(target_eq.rows, vec![vec![json!(19)]]);
+        assert!(!target_eq.truncated);
+    }
+
+    #[test]
+    fn unfiltered_owned_adapter_reports_truncation_when_candidates_hit_limit() {
+        struct UnfilteredOwned<'a>(&'a InMemoryGraphStore);
+
+        impl CypherGraph for UnfilteredOwned<'_> {
+            fn get_node(&self, id: &str) -> Result<Option<NodeRecord>, GraphStoreError> {
+                Ok(self.0.get_node(id).cloned())
+            }
+
+            fn query_nodes(&self, query: NodeQuery) -> Result<Vec<NodeRecord>, GraphStoreError> {
+                // Intentionally ignore query.properties to exercise candidate exhaustion
+                // when post-query filtering rejects every candidate in the prefix.
+                Ok(self.0.query_nodes(NodeQuery {
+                    label: query.label,
+                    limit: query.limit,
+                    ..NodeQuery::default()
+                }))
+            }
+
+            fn neighbors(&self, query: NeighborQuery) -> Result<Vec<NeighborHit>, GraphStoreError> {
+                Ok(self.0.neighbors(query))
+            }
+
+            fn graph_version(&self) -> Result<u64, GraphStoreError> {
+                Ok(self.0.stats().version)
+            }
+        }
+
+        let store = item_store(20);
+        let out = execute_with_cap(
+            &UnfilteredOwned(&store),
+            "MATCH (n:Item) WHERE n.rank = 19 RETURN n.rank",
+            5,
+        )
+        .unwrap();
+        assert!(out.rows.is_empty());
+        assert!(
+            out.truncated,
+            "candidate limit hit must report truncation even when accepted bindings are empty"
+        );
     }
 }
